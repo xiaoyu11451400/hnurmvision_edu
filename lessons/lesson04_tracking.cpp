@@ -79,6 +79,10 @@ inline ArmorSize armorSizeOf(bool large) {
 constexpr int kLockHitFrames = 3;
 constexpr int kLockWindowFrames = 6;
 constexpr double kTempLostGraceSec = 0.5;  // TEMP_LOST 宽限时间
+// 目标硬锁（ID Lock）的超时解锁帧数：锁定的 ID 连续这么多帧没有有效观测，
+// 就强制解除锁定并清空滤波器，允许重新挑选目标（防止目标跑掉后死锁）。
+// 仿真约 40 fps，20 帧 ≈ 0.5 s。
+constexpr int kIdLockLostFrames = 20;
 
 // ---------------- 解算前 / 后的筛选阈值 ----------------
 constexpr double kMinQuadAreaPx2 = 250.0;       // 角点围成的面积下限，过滤碎片误检
@@ -678,6 +682,7 @@ void resetLock(TrackingState& state) {
   state.vehicle_model_hold_frames = 0;
   state.omega_obs = 0.0;
   state.lost_watchdog_frames = 0;
+  state.locked_lost_frames = 0;
   state.predictions.clear();
   state.pending_prediction_errors.clear();
   state.has_estimated_box = false;
@@ -690,8 +695,15 @@ bool classCompatible(int locked_class_id, int candidate_class_id) {
   // 模型类别索引偶尔会给出训练集之外的分数（例如 12），这类编号不可信，
   // 一律当作"未知"，避免因为一次误分类而永久拒绝正确的板子。
   const auto known = [](int id) { return id >= 1 && id <= 7; };
-  if (!known(locked_class_id) || !known(candidate_class_id)) return true;
-  return locked_class_id == candidate_class_id;
+  // ---- 目标硬锁（ID Lock）----
+  // 已经锁定了某个编号（>=1）时，只接受同一编号的候选：
+  // 即使神经网络在同一帧里看到别的编号且置信度更高，也直接丢弃，绝不进入 EKF。
+  // 锁定编号未知（-1，检测器没读出编号）时无法做硬锁，退回"空间关联"。
+  if (known(locked_class_id)) {
+    if (!known(candidate_class_id)) return false;  // 锁定期内编号未知的候选一律不收
+    return locked_class_id == candidate_class_id;
+  }
+  return true;
 }
 
 }  // namespace
@@ -1026,9 +1038,12 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
         // 看到板子但没被采用的情况由下面的 LOST 看门狗统一计数
         break;
       case TrackPhase::kDetecting: {
-        // 滑窗命中计数：命中记 1、丢帧记 0，窗口内命中数达标即锁定
+        // 滑窗命中计数：命中记 1、丢帧记 0，窗口内命中数达标即锁定。
+        // 目标硬锁：编号一旦确定就不再改动；只有当前编号未知时才从本帧观测采纳。
         if (measurement_used) {
-          state.locked_class_id = selected->armor.class_id;
+          if (!(state.locked_class_id >= 1)) {
+            state.locked_class_id = selected->armor.class_id;
+          }
           state.last_seen_time = timestamp;
         }
         state.hit_window.push_back(measurement_used);
@@ -1126,6 +1141,31 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
     }
   } else {
     state.lost_watchdog_frames = 0;
+  }
+
+  // ---------------- 目标硬锁（ID Lock）超时解锁 ----------------
+  // 处于锁定态（TRACKING / TEMP_LOST）且锁定编号已知时：
+  //   - 本帧成功用上了该编号观测  -> 计数清零；
+  //   - 本帧没有用上（丢检，或被硬锁挡掉的其他编号观测）-> 累加；
+  // 连续 kIdLockLostFrames 帧都没有用上，说明目标确实跑掉了：
+  // 强制解除锁定（清空 locked_class_id）并 resetLock，下一帧即可重新挑选目标。
+  // 注意：短暂丢检期间锁定的 ID 保持不变，即使视野里出现别的编号也不会更新 EKF。
+  const bool id_locked = state.locked_class_id >= 1;
+  if (id_locked && (state.phase == TrackPhase::kTracking ||
+                    state.phase == TrackPhase::kTempLost)) {
+    if (measurement_used) {
+      state.locked_lost_frames = 0;
+    } else {
+      ++state.locked_lost_frames;
+      if (state.locked_lost_frames >= kIdLockLostFrames) {
+        std::fprintf(stderr,
+                     "[lesson04] ID LOCK timeout: id=%d lost %d frames -> unlock & resetLock\n",
+                     state.locked_class_id, state.locked_lost_frames);
+        resetLock(state);  // 内部会把 locked_class_id 清成 -1，即解除硬锁
+      }
+    }
+  } else {
+    state.locked_lost_frames = 0;
   }
 
   // ---------------- 5. 保存本帧观测（画框 / 下一帧关联） ----------------

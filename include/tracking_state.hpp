@@ -222,6 +222,9 @@ struct TrackingState {
   // LOST 状态的看门狗计数：连续多少帧没有成功用上任何观测。
   // 达到上限后强制 resetLock，保证不会因为残留的病态状态卡死在 LOST。
   int lost_watchdog_frames = 0;
+  // 目标硬锁（ID Lock）的超时计数：锁定后连续多少帧没有用上该 ID 的观测。
+  // 达到上限就强制解除锁定（清空 locked_class_id），允许重新挑选目标。
+  int locked_lost_frames = 0;
   std::deque<bool> hit_window;         // DETECTING 阶段的命中历史（true=本帧命中同一块板）
   TimePoint last_frame_time{};         // 上一帧图像时刻（求 dt 用）
   TimePoint last_seen_time{};          // 最近一次有效观测时刻
