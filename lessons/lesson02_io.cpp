@@ -59,6 +59,10 @@ void IoContext::open() {
   recv_sub_ = node_->create_subscription<RecvMsg>(
       "/vision_receive_data", qos,
       [this](RecvMsg::ConstSharedPtr msg) { on_feedback(std::move(msg)); });
+  // /tf 真值：仿真器以默认 QoS（reliable）发布整棵树；这里同样用 keep_last(1)，
+  // 只关心最新一帧，供第 4 讲做「解算值 / 预测值 vs 真值」的误差展示。
+  tf_sub_ = node_->create_subscription<TfMsg>(
+      "/tf", qos, [this](TfMsg::ConstSharedPtr msg) { on_tf(std::move(msg)); });
   send_pub_ =
       node_->create_publisher<SendMsg>("/vision_send_data", qos);
 
@@ -107,6 +111,32 @@ void IoContext::on_feedback(RecvMsg::ConstSharedPtr msg) {
   work_mode_ = msg->work_mode.data;
 }
 
+// 收取 /tf：把 ROS 的 TransformStamped 列表转成与框架无关的 TfTransform 数组。
+// 名称、平移和四元数原样保留，坐标系的解释交给算法层完成。
+void IoContext::on_tf(TfMsg::ConstSharedPtr msg) {
+  if (!msg) return;
+  std::vector<TfTransform> transforms;
+  transforms.reserve(msg->transforms.size());
+  for (const auto& tf : msg->transforms) {
+    TfTransform item;
+    item.parent = tf.header.frame_id;
+    item.child = tf.child_frame_id;
+    item.translation = Eigen::Vector3d(tf.transform.translation.x, tf.transform.translation.y,
+                                      tf.transform.translation.z);
+    item.rotation = Eigen::Quaterniond(tf.transform.rotation.w, tf.transform.rotation.x,
+                                       tf.transform.rotation.y, tf.transform.rotation.z);
+    item.rotation.normalize();
+    transforms.push_back(std::move(item));
+  }
+
+  std::lock_guard<std::mutex> lock(mutex_);
+  latest_tf_ = std::move(transforms);
+  latest_tf_time_ = map_ros_stamp(msg->transforms.empty() ? builtin_interfaces::msg::Time{}
+                                                          : msg->transforms.front().header.stamp)
+                        .value_or(Clock::now());
+  tf_valid_ = true;
+}
+
 std::optional<SensorData> IoContext::read() {
   if (!executor_) return std::nullopt;
   // 给回调一次执行机会；有超时，Ctrl+C 不会被卡住。
@@ -140,6 +170,15 @@ std::optional<SensorData> IoContext::read() {
       Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitY()) *
       Eigen::AngleAxisd(-roll, Eigen::Vector3d::UnitX());
   data.imu_q.normalize();
+
+  // /tf 真值：与图像同一时刻的 tf 树交给算法层；超过输入过期阈值就当作无效。
+  // 它只用于误差展示，滤波器本身不读取这里的任何数据。
+  const double tf_age = std::chrono::duration<double>(Clock::now() - latest_tf_time_).count();
+  if (tf_valid_ && tf_age <= kMaxInputAgeSec && !latest_tf_.empty()) {
+    data.ground_truth.valid = true;
+    data.ground_truth.timestamp = latest_tf_time_;
+    data.ground_truth.transforms = latest_tf_;  // 向量拷贝，保持 IO 缓冲不被算法持有
+  }
 
   delivered_seq_ = image_seq_;
   return data;
@@ -211,6 +250,7 @@ void IoContext::close() {
   if (executor_) executor_.reset();
   image_sub_.reset();
   recv_sub_.reset();
+  tf_sub_.reset();
   send_pub_.reset();
   node_.reset();
   context_.reset();

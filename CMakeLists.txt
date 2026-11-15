@@ -6,6 +6,8 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(hnurm_interfaces REQUIRED)
+# 第 4 讲通过订阅 /tf 读取仿真真值，用于课业演示的误差对比
+find_package(tf2_msgs REQUIRED)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc highgui calib3d)
 find_package(Eigen3 REQUIRED)
 find_package(yaml-cpp REQUIRED)
@@ -13,7 +15,7 @@ find_package(OpenVINO REQUIRED)
 add_library(training_io io/config.cpp)
 target_include_directories(training_io PUBLIC include io ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(training_io Eigen3::Eigen yaml-cpp ${OpenCV_LIBS})
-ament_target_dependencies(training_io rclcpp sensor_msgs hnurm_interfaces)
+ament_target_dependencies(training_io rclcpp sensor_msgs hnurm_interfaces tf2_msgs)
 target_compile_options(training_io PRIVATE -Wall -Wextra -Wpedantic)
 add_library(training_lessons lessons/lesson02_io.cpp
  lessons/lesson03_detection.cpp lessons/lesson04_tracking.cpp

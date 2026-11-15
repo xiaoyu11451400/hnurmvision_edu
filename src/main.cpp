@@ -29,6 +29,10 @@ int main(int argc, char** argv) {
     auto input = devices.read();
     training::Command command{};
     if (input) {
+      // 第 4 讲的 /tf 真值只用于"解算值 / 预测值 vs 真值"的误差展示，
+      // 先交给跨帧状态，再由 lesson04_tracking 内部读取。
+      tracking.ground_truth = input->ground_truth;
+
       const auto armors = training::lesson03_detection(input->image);
       // 先跟踪：PnP 使用未绘制的原始图像，绘制不会影响解算
       const auto target = training::lesson04_tracking(
@@ -38,6 +42,8 @@ int main(int argc, char** argv) {
 
       // 检测框/置信度直接画在第二讲订阅得到的原始相机图像上（原地绘制）
       training::lesson03_draw_armors(input->image, armors);
+      // 第 4 讲：EKF 估计框、250ms 预测框与左下角误差信息
+      training::lesson04_draw_tracking(input->image, tracking);
     }
     if (interrupted) break;
     devices.write(command);

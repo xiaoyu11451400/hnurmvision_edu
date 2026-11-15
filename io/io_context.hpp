@@ -12,12 +12,14 @@
 #include <rclcpp/publisher.hpp>
 #include <rclcpp/subscription.hpp>
 #include <sensor_msgs/msg/image.hpp>
+#include <tf2_msgs/msg/tf_message.hpp>
 
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <utility>
+#include <vector>
 
 namespace training::io {
 struct IoContext {
@@ -33,9 +35,11 @@ struct IoContext {
   using ImageMsg = sensor_msgs::msg::Image;
   using RecvMsg = hnurm_interfaces::msg::VisionRecvData;
   using SendMsg = hnurm_interfaces::msg::VisionSendData;
+  using TfMsg = tf2_msgs::msg::TFMessage;
 
   void on_image(ImageMsg::ConstSharedPtr msg);
   void on_feedback(RecvMsg::ConstSharedPtr msg);
+  void on_tf(TfMsg::ConstSharedPtr msg);
   void publish_stop();
 
   rclcpp::Context::SharedPtr context_;
@@ -43,6 +47,7 @@ struct IoContext {
   std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;
   rclcpp::Subscription<ImageMsg>::SharedPtr image_sub_;
   rclcpp::Subscription<RecvMsg>::SharedPtr recv_sub_;
+  rclcpp::Subscription<TfMsg>::SharedPtr tf_sub_;
   rclcpp::Publisher<SendMsg>::SharedPtr send_pub_;
 
   mutable std::mutex mutex_;
@@ -51,6 +56,11 @@ struct IoContext {
   TimePoint latest_image_time_{};
   std::uint64_t image_seq_ = 0;
   std::uint64_t delivered_seq_ = 0;
+
+  // /tf 真值：仿真器每帧发布整棵树，这里只保留最新一条并记录其 ROS 时间戳。
+  std::vector<TfTransform> latest_tf_;
+  TimePoint latest_tf_time_{};
+  bool tf_valid_ = false;
 
   bool feedback_valid_ = false;
   double gimbal_yaw_deg_ = 0.0;

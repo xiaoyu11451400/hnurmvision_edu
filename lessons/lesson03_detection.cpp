@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <numeric>
@@ -19,8 +20,11 @@ namespace {
 
 // ---------------- 模型与后处理配置 ----------------
 const std::string MODEL_PATH = "model/best.xml";
-constexpr float CONF_THRESHOLD = 0.65f;
-constexpr float NMS_THRESHOLD = 0.4f;
+// 置信度阈值：装甲板在远处像素少，网络得分偏低，0.65 会大面积漏检；
+// 先降到 0.35 观察命中率，误检交给第四讲的几何/关联筛选处理。
+constexpr float CONF_THRESHOLD = 0.35f;
+// NMS 阈值：0.4 对重叠装甲板偏严，放到 0.5（同一辆车相邻板 IoU 通常 < 0.5）
+constexpr float NMS_THRESHOLD = 0.5f;
 constexpr int INPUT_W = 640;
 constexpr int INPUT_H = 640;
 constexpr int NUM_KEYPOINTS = 4;  // 每个装甲板 4 个角点，每个点 x,y 两个值
@@ -193,6 +197,14 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image) {
   };
   std::vector<Detection> detections;
 
+  // ---------------- 调试：神经网络原始输出 ----------------
+  // 设置环境变量 LESSON03_DEBUG=1 后，每帧打印"过阈值前"得分最高的若干候选，
+  // 用来判断网络到底是没认出来（最高分都很低），还是认出来了但被阈值/类别过滤掉。
+  const bool debug = std::getenv("LESSON03_DEBUG") != nullptr;
+  float debug_top_score = 0.f;
+  int debug_top_class = -1;
+  int debug_above_threshold = 0;
+
   for (int i = 0; i < num_boxes; ++i) {
     // 索引 4 起是各类别分数（单类别模型时索引 4 就是置信度）。
     // 取最大类别分数作为该框的置信度和类别。
@@ -205,6 +217,14 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image) {
         class_id = c;
       }
     }
+    if (debug) {
+      if (confidence > debug_top_score) {
+        debug_top_score = confidence;
+        debug_top_class = class_id;
+      }
+      if (confidence >= CONF_THRESHOLD) ++debug_above_threshold;
+    }
+
     if (confidence < CONF_THRESHOLD) continue;
 
     Detection d;
@@ -282,6 +302,18 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image) {
   // 按置信度降序返回，调用方可以直接取第一个作为最可信目标
   std::sort(armors.begin(), armors.end(),
             [](const Armor& a, const Armor& b) { return a.confidence > b.confidence; });
+
+  if (debug) {
+    // 每帧一行：最高原始分/类别、过阈值框数、NMS 后框数
+    std::fprintf(stderr,
+                 "[lesson03][dbg] top_score=%.3f top_class=%d above_thr(%d)=%d nms_kept=%d\n",
+                 debug_top_score, debug_top_class, static_cast<int>(CONF_THRESHOLD),
+                 debug_above_threshold, static_cast<int>(keep.size()));
+    for (const Armor& armor : armors) {
+      std::fprintf(stderr, "[lesson03][dbg]   armor class=%d score=%.3f large=%d\n",
+                   armor.class_id, armor.confidence, static_cast<int>(armor.large_armor));
+    }
+  }
 
   // ---------------- 6. 可视化 ----------------
   // 绘制交给 main 在原始相机图像上完成（lesson03_draw_armors），

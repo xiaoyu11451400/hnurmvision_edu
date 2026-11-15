@@ -10,5 +10,8 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image);
 void lesson03_draw_armors(cv::Mat& image, const std::vector<Armor>& armors);
 std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,
     TimePoint timestamp, const Eigen::Quaterniond& imu_q, const CameraCalibration& calibration, TrackingState& state);
+// 把第四讲的跟踪框、250 ms 预测框和误差文字直接绘制在相机画面上（原地修改）。
+// 由 main 在检测框绘制之后调用，保证 PnP 先使用未绘制的原始图像。
+void lesson04_draw_tracking(cv::Mat& image, const TrackingState& state);
 Command lesson05_aiming(const Target& target, TimePoint timestamp, double bullet_speed);
 }  // namespace training

@@ -3,6 +3,8 @@
 #include <opencv2/core.hpp>
 #include <array>
 #include <chrono>
+#include <string>
+#include <vector>
 
 namespace training {
 using Clock = std::chrono::steady_clock;
@@ -19,11 +21,30 @@ struct CameraCalibration {
   bool valid() const { return !matrix.empty(); }
 };
 
+// /tf 中的一条坐标变换：child 坐标系在 parent 坐标系下的位姿。
+// 仿真器把 "map" -> "odom" -> "gimbal_link" -> "camera_link"
+// -> "camera_optical_frame" 以及 "map" -> "armor_<id>" 全部放进同一条 TFMessage，
+// 因此一条消息即可还原任意已发布坐标系之间的相对位姿。
+struct TfTransform {
+  std::string parent;  // 父坐标系名，对应 header.frame_id
+  std::string child;   // 子坐标系名，对应 child_frame_id
+  Eigen::Vector3d translation = Eigen::Vector3d::Zero();  // m
+  Eigen::Quaterniond rotation = Eigen::Quaterniond::Identity();
+};
+
+// 仿真真值（只读，仅用于课业演示中的误差展示，绝不参与滤波）。
+struct GroundTruth {
+  bool valid = false;
+  TimePoint timestamp{};
+  std::vector<TfTransform> transforms;  // 本帧 tf 树（可能包含能量机关等无关目标）
+};
+
 struct SensorData {
   cv::Mat image;  // CV_8UC3，BGR，独立拥有像素内存
   TimePoint timestamp{};
   Eigen::Quaterniond imu_q = Eigen::Quaterniond::Identity();
   double bullet_speed = 0;  // m/s
+  GroundTruth ground_truth;   // /tf 真值，可能无效
 };
 
 // 第三讲输出：一块装甲板的图像观测。
