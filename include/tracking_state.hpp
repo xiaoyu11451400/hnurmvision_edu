@@ -269,6 +269,10 @@ struct TrackingState {
 
   bool suppress_prediction_box = false;  // 本帧不画预测框（换板瞬间）
   bool prediction_valid = false;         // 本帧预测框是否可绘制
+  // 侧面视角画框基准（仅显示用）：板外法线与相机视线夹角 > 45° 时为 true，
+  // 此时黄框/橙框已整体对齐到本帧检测框中心，避免透视形变造成的明显错位。
+  bool has_side_view_align = false;
+  double side_view_yaw_deg = 0.0;
 
   // ---- 250 ms 预测历史 ----
   std::deque<PredictionRecord> predictions;

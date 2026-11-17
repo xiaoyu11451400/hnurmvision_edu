@@ -154,6 +154,10 @@ const cv::Scalar kColorShadow(0, 0, 0);
 // kQuadInsetPx 把四角向内收一点，抵消笔画以折线为中心向两侧展开的半个线宽。
 constexpr int kLineThickness = 1;
 constexpr float kQuadInsetPx = 0.75f;
+// 侧面视角判定角度（°）：板外法线与相机视线的夹角超过该值即视为接近侧面，
+// 此时 EKF 的 3D 中心投影与检测框（可见面积的 2D 中心）会明显错位，
+// 画框基准改为直接对齐本帧绿框中心。
+constexpr double kSideViewYawDeg = 45.0;
 // 参考（绿框）尺寸小于该像素数时不做形状替换：太远的板检测框只有几个像素，
 // 用它去缩放 EKF/预测框只会放大噪声。
 constexpr float kMinReferenceBoxPx = 4.0f;
@@ -1258,6 +1262,79 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
   // 这里不再据此禁画：一致性差时最多框略歪，仍然比完全不画更有用。
   const bool plate_orientation_consistent = state.has_last_observation;
 
+  // ---------------- 7-0. 侧面视角的框基准切换（纯可视化） ----------------
+  // 问题：EKF 推算的是装甲板（车体）的 3D 几何中心，而神经网络绿框是"可见面积"的
+  // 2D 图像中心。目标转到接近侧面时透视形变很大，两者在画面上会明显错位。
+  // 处理：用当前偏航角判断视角。板外法线相对相机视线的夹角超过 45° 即视为侧面，
+  //   - 侧面（|yaw| > 45°）：黄框/橙框的基准点直接用本帧绿框中心（强行对齐），
+  //   - 正面/小角度（|yaw| <= 45°）：继续用 EKF 的 3D 投影点，保留平滑预测的连贯性。
+  // 只影响画框位置，不改任何滤波/预测数值；侧面时橙框相对绿框中心的偏移
+  // 取"预测板中心投影 - 估计板中心投影"的像素位移，保证仍能看出 250 ms 的预测方向。
+  bool side_view = false;
+  double side_yaw_deg = 0.0;
+  if (state.ekf.initialized) {
+    // 板外法线在世界系：Rz(psi) * (1,0,0)；转到相机系后与视线（相机 +z 轴反向）比较。
+    //   n_cam ≈ (0,0,-1) -> 正对相机，夹角 0°
+    //   n_cam ≈ (±1,0,0) -> 侧对相机，夹角 90°
+    const Eigen::Vector3d normal_world(std::cos(state.ekf.x(6)), std::sin(state.ekf.x(6)), 0.0);
+    const Eigen::Vector3d normal_camera = world_from_camera.transpose() * normal_world;
+    side_yaw_deg =
+        rad2deg(std::atan2(std::abs(normal_camera.x()), std::max(-normal_camera.z(), 1e-6)));
+    side_view = side_yaw_deg > kSideViewYawDeg;
+  }
+  // 绿框（本帧是否检到）中心；没检到时为 NaN，下面按不可用处理
+  cv::Point2f detection_center(std::numeric_limits<float>::quiet_NaN(),
+                               std::numeric_limits<float>::quiet_NaN());
+  const bool has_detection_center = selected != nullptr;
+  if (has_detection_center) {
+    detection_center = cv::Point2f(0.f, 0.f);
+    for (const cv::Point2f& p : selected->armor.corners) detection_center += p;
+    detection_center *= 0.25f;
+  }
+
+  // 把一组四边形角点整体平移（侧面对齐用）
+  const auto shiftQuad = [](const std::array<cv::Point2f, 4>& quad, cv::Point2f delta) {
+    std::array<cv::Point2f, 4> out{};
+    for (int i = 0; i < 4; ++i) out[i] = quad[i] + delta;
+    return out;
+  };
+  // 把相机系下的单个 3D 点投影到像素（用于求 EKF 板中心的图像位置）
+  const auto projectPointPx = [&calibration](const Eigen::Vector3d& t_camera) {
+    const cv::Vec3d rvec0(0.0, 0.0, 0.0);
+    const cv::Vec3d tvec(t_camera.x(), t_camera.y(), t_camera.z());
+    std::vector<cv::Point2f> px;
+    cv::projectPoints(std::vector<cv::Point3f>{cv::Point3f(0.f, 0.f, 0.f)}, rvec0, tvec,
+                      calibration.matrix, calibration.distortion, px);
+    if (px.empty() || !std::isfinite(px[0].x) || !std::isfinite(px[0].y)) {
+      return cv::Point2f(std::numeric_limits<float>::quiet_NaN(),
+                         std::numeric_limits<float>::quiet_NaN());
+    }
+    return px[0];
+  };
+  // EKF 估计的板中心在图像上的投影位置（侧面视角对齐的参照点）
+  cv::Point2f ekf_center_px(std::numeric_limits<float>::quiet_NaN(),
+                            std::numeric_limits<float>::quiet_NaN());
+  bool has_ekf_center_px = false;
+  if (state.ekf.initialized) {
+    const Eigen::Vector3d p_armor_world =
+        state.vehicle_center_model
+            ? TargetEkf::armorPosition(state.ekf.x.head<3>(), state.ekf.x(6),
+                                       state.last_lever_body)
+            : state.ekf.x.head<3>();
+    const Eigen::Vector3d p_camera = extrinsic.gimbalToCamera(imu_q.inverse() * p_armor_world);
+    ekf_center_px = projectPointPx(p_camera);
+    has_ekf_center_px = std::isfinite(ekf_center_px.x) && std::isfinite(ekf_center_px.y);
+  }
+  // 侧面视角对齐的整体像素位移：把 EKF 估计中心挪到本帧绿框中心上。
+  // EKF 黄框与 PRED 橙框都套用同一个位移，因此橙框相对黄框的"预测位移"完全保留。
+  const bool align_to_detection =
+      side_view && has_detection_center && has_ekf_center_px;
+  const cv::Point2f side_shift =
+      align_to_detection ? (detection_center - ekf_center_px) : cv::Point2f(0.f, 0.f);
+  // 记录给左下角面板显示（只读，不参与任何计算）
+  state.has_side_view_align = align_to_detection;
+  state.side_view_yaw_deg = side_yaw_deg;
+
   // 7a. 用"本帧"的真值结算上一帧刚挂起的预测。
   // 预测是在 t0 时刻算出的 t0+n 位置，而它到点时（due <= t）当前帧的真值对应的是 t，
   // 因此只有等到 due 的那个图像帧（本帧）拿到真值后比较，才是"n 毫秒后的预测 vs 真值"。
@@ -1390,6 +1467,10 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
         state.predicted_box =
             matchReferenceShape(state.predicted_box, state.last_armor.corners);
       }
+      // 侧面视角：整体平移到绿框中心（黄框、橙框用同一个位移，预测位移不变）
+      if (align_to_detection) {
+        state.predicted_box = shiftQuad(state.predicted_box, side_shift);
+      }
       state.has_predicted_box = true;
       state.prediction_valid = true;
     }
@@ -1420,6 +1501,10 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
     // 与绿框同形状：投影只给出框中心（EKF 估计的板中心），尺寸/倾角沿用检测框。
     if (state.has_last_observation) {
       state.estimated_box = matchReferenceShape(state.estimated_box, state.last_armor.corners);
+    }
+    // 侧面视角：整体平移到绿框中心（与橙框共用同一个位移，保证两框相对位置不变）
+    if (align_to_detection) {
+      state.estimated_box = shiftQuad(state.estimated_box, side_shift);
     }
     state.has_estimated_box = true;
   }
@@ -1492,10 +1577,13 @@ void lesson04_draw_tracking(cv::Mat& image, const TrackingState& state) {
   // MODEL 告诉演示者当前用的是哪种状态基准：
   //   plate      = 板中心模型（常态平移，框直接咬住检测到的装甲板中心）
   //   vehicle    = 车体中心模型（旋转换板态，板位由车体中心 + 偏航角反推）
-  std::snprintf(line0, sizeof(line0), "STATE %s   MODEL %s   n=%dms   cand=%d",
+  // VIEW 显示当前画框基准：front = EKF 3D 投影点；side = 已对齐到检测框中心。
+  const bool side_view = state.has_side_view_align;
+  const double side_view_deg = state.side_view_yaw_deg;
+  std::snprintf(line0, sizeof(line0), "STATE %s   MODEL %s   VIEW %s %.0fdeg   n=%dms",
                 phaseName(state.phase), state.vehicle_center_model ? "vehicle" : "plate",
-                static_cast<int>(kPredictionHorizonSec * 1000.0),
-                static_cast<int>(state.predictions.size()));
+                side_view ? "side" : "front", side_view_deg,
+                static_cast<int>(kPredictionHorizonSec * 1000.0));
 
   if (state.ekf.initialized) {
     std::snprintf(line1, sizeof(line1), "EKF pos(m) x=%+.3f y=%+.3f z=%+.3f",
