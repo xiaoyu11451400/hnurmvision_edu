@@ -83,6 +83,7 @@ struct AimTelemetry {
   bool aligned = false;
   bool centered = false;
   bool target_predicted = false;
+  bool smooth = false;  // 目标处于平稳平直段，开火门控已放宽
 
   double v0 = 0.0;        // 平滑后弹速
   double v0_raw = 0.0;    // 原始弹速
@@ -149,6 +150,21 @@ struct AimState {
   };
   std::deque<MotionSample> motion_samples;
   bool has_motion = false;
+  // 最近一次二次拟合是否通过了残差/一致性检查。用于区分"平滑可信的运动"
+  // 与"刚重置/拟合失败只能退回 EKF 速度"的情况，决定开火门控的宽严。
+  bool motion_fit_trusted = false;
+
+  // 往复目标（平移靶）的正弦模型：p(t) = center + axis·(a·sin(w t)+b·cos(w t))。
+  // 端点处速度→0，二次拟合的端点导数不稳定；直接拟合整个往复轨迹可以把
+  // 换向端的系统性外偏消掉。仅在轨迹近似直线、拟合残差小时启用。
+  std::deque<MotionSample> sine_samples;
+  bool sinusoid_valid = false;
+  TimePoint sinusoid_ref{};
+  Eigen::Vector3d sinusoid_center = Eigen::Vector3d::Zero();
+  Eigen::Vector3d sinusoid_axis = Eigen::Vector3d::UnitX();
+  double sinusoid_sin = 0.0;
+  double sinusoid_cos = 0.0;
+  double sinusoid_omega = 0.0;
   TimePoint motion_time{};
   Eigen::Vector3d motion_position = Eigen::Vector3d::Zero();
   Eigen::Vector3d motion_velocity = Eigen::Vector3d::Zero();

@@ -207,6 +207,13 @@ BallisticSolution solveBallisticDrag(double v0, double d, double h, const Ballis
 //  门控参数
 // ---------------------------------------------------------------------------
 constexpr double kFireAlignRad = 0.35 * kPi / 180.0;  // 开火所需的云台对准误差
+// 运动平稳（中段、速度稳定、拟合可信）时放宽对准门限：此时预测误差本身很小，
+// 云台跟随误差是主要残差，放宽能把射频打满；折返/急停附近仍用严格门限。
+constexpr double kFireAlignRelaxedRad = 1.10 * kPi / 180.0;
+constexpr double kSmoothMinSpeedMps = 0.25;
+constexpr double kSmoothMaxAccelMps2 = 0.35;
+// 平稳段允许最多少帧外推后开火（TEMP_LOST 的单帧外推仍可用）。
+constexpr int kSmoothPredictedStreak = 1;
 constexpr double kCoastMaxSec = 0.45;                 // 丢靶后最多继续外推多久
 constexpr double kShootMaxTargetAgeSec = 0.35;        // 超过这个年龄不盲射
 // 注：这是"图像年龄"，已经由上面的外推补偿；阈值只用于防止拿几帧前的旧状态乱打。
@@ -255,6 +262,19 @@ constexpr double kMotionMaxVelocityErrorMps = 0.45;
 // 外推 0.3 s 会变成好几厘米的横向偏差。
 constexpr double kVelocityDeadbandMps = 0.20;
 
+// 往复正弦模型参数。平移靶是"1 m/s 往复"的固定轨迹，端点速度为零，
+// 任何基于瞬时速度的线性/二次外推在换向端都会系统性地向外多打。
+// 用最近若干秒的整段轨迹拟合正弦，端点位置/速度都直接由模型给出。
+constexpr std::size_t kSineMaxSamples = 220;
+constexpr double kSineWindowSec = 8.0;
+constexpr std::size_t kSineMinSamples = 20;
+constexpr double kSineMinSpanSec = 2.5;
+constexpr double kSineMinAmpM = 0.06;
+constexpr double kSineMaxResidualM = 0.025;
+constexpr double kSineMinAxisRatio = 4.0;  // 主轴方差/次轴方差，排除圆周运动
+
+void updateSinusoidModel(AimState& state);
+
 // 用最近 0.6 s 的直接观测拟合 p(τ) = p0 + v·τ + ½a·τ²。
 // 只做匀速外推时，横向靶在换向附近会少算几厘米提前量；二次项补上这一块。
 void updateMotionModel(AimState& state, const Target& target, TimePoint target_time,
@@ -270,6 +290,7 @@ void updateMotionModel(AimState& state, const Target& target, TimePoint target_t
     return;
   }
 
+  state.motion_fit_trusted = false;  // 本帧重新拟合，成功后再置 true
   auto& samples = state.motion_samples;
   if (!samples.empty()) {
     const double dt = secondsBetween(target_time, samples.back().time);
@@ -292,6 +313,15 @@ void updateMotionModel(AimState& state, const Target& target, TimePoint target_t
          secondsBetween(target_time, samples.front().time) > kMotionWindowSec) {
     samples.pop_front();
   }
+
+  // 正弦模型用更长的时间窗（往复周期 4 s 量级），单独维护一条历史。
+  state.sine_samples.push_back(AimState::MotionSample{target_time, target.position});
+  while (state.sine_samples.size() > kSineMaxSamples) state.sine_samples.pop_front();
+  while (!state.sine_samples.empty() &&
+         secondsBetween(target_time, state.sine_samples.front().time) > kSineWindowSec) {
+    state.sine_samples.pop_front();
+  }
+  updateSinusoidModel(state);
 
   // 先用第四讲的速度作为兜底；拟合成功再替换。
   state.has_motion = true;
@@ -339,6 +369,7 @@ void updateMotionModel(AimState& state, const Target& target, TimePoint target_t
   }
 
   state.motion_velocity = velocity;
+  state.motion_fit_trusted = true;
   const double accel_norm = acceleration.norm();
   if (accel_norm >= kMotionAccelUseThreshold) {
     acceleration *= kMotionAccelDamping;
@@ -348,6 +379,135 @@ void updateMotionModel(AimState& state, const Target& target, TimePoint target_t
     }
     state.motion_acceleration = acceleration;
   }
+}
+
+// 在已知运动近似"沿一条直线的往复"时，拟合 p(t)=center+axis·(a·sin(wt)+b·cos(wt))。
+// 频率在 [0.3, 4.0] rad/s 内粗搜 + 三轮细化；对每个频率做线性最小二乘
+// （未知量 a,b,常数），取整段残差最小者。残差、振幅、主轴方差比任一不满足就置无效，
+// 这样静止靶（振幅小）和旋转靶（圆周运动，主轴比≈1）都不会误用。
+void updateSinusoidModel(AimState& state) {
+  state.sinusoid_valid = false;
+  const auto& samples = state.sine_samples;
+  if (samples.size() < kSineMinSamples) return;
+  const double span = secondsBetween(samples.back().time, samples.front().time);
+  if (!(span >= kSineMinSpanSec)) return;
+
+  Eigen::Vector3d mean = Eigen::Vector3d::Zero();
+  for (const auto& sample : samples) mean += sample.position;
+  mean /= static_cast<double>(samples.size());
+
+  double cxx = 0.0;
+  double cxy = 0.0;
+  double cyy = 0.0;
+  for (const auto& sample : samples) {
+    const double dx = sample.position.x() - mean.x();
+    const double dy = sample.position.y() - mean.y();
+    cxx += dx * dx;
+    cxy += dx * dy;
+    cyy += dy * dy;
+  }
+  const double n = static_cast<double>(samples.size());
+  cxx /= n;
+  cxy /= n;
+  cyy /= n;
+  const double trace = cxx + cyy;
+  const double disc = std::sqrt(std::max(0.0, 0.25 * (cxx - cyy) * (cxx - cyy) + cxy * cxy));
+  const double lambda_max = 0.5 * trace + disc;
+  const double lambda_min = std::max(0.5 * trace - disc, 1e-9);
+  if (!(lambda_max / lambda_min >= kSineMinAxisRatio)) return;  // 不是直线往复
+
+  Eigen::Vector2d axis2;
+  if (std::abs(cxy) > 1e-9) {
+    axis2 = Eigen::Vector2d(cxy, lambda_max - cxx).normalized();
+  } else {
+    axis2 = (cxx >= cyy) ? Eigen::Vector2d(1.0, 0.0) : Eigen::Vector2d(0.0, 1.0);
+  }
+  const Eigen::Vector3d axis(axis2.x(), axis2.y(), 0.0);
+  const double mean_along = mean.dot(axis);
+  const TimePoint ref = samples.front().time;
+
+  double best_omega = 0.0;
+  double best_rms = std::numeric_limits<double>::max();
+  double best_sin = 0.0;
+  double best_cos = 0.0;
+  const auto fit_at = [&](double omega, double& coef_sin, double& coef_cos, double& rms) {
+    Eigen::Matrix3d normal = Eigen::Matrix3d::Zero();
+    Eigen::Vector3d rhs = Eigen::Vector3d::Zero();
+    for (const auto& sample : samples) {
+      const double t = secondsBetween(sample.time, ref);
+      const double u = sample.position.dot(axis) - mean_along;
+      const Eigen::Vector3d basis(std::sin(omega * t), std::cos(omega * t), 1.0);
+      normal += basis * basis.transpose();
+      rhs += basis * u;
+    }
+    const Eigen::Vector3d coef = normal.ldlt().solve(rhs);
+    if (!coef.allFinite()) {
+      rms = std::numeric_limits<double>::max();
+      return;
+    }
+    double sq = 0.0;
+    for (const auto& sample : samples) {
+      const double t = secondsBetween(sample.time, ref);
+      const double u = sample.position.dot(axis) - mean_along;
+      const double predicted =
+          coef(0) * std::sin(omega * t) + coef(1) * std::cos(omega * t) + coef(2);
+      sq += (predicted - u) * (predicted - u);
+    }
+    coef_sin = coef(0);
+    coef_cos = coef(1);
+    rms = std::sqrt(sq / n);
+  };
+
+  for (int i = 0; i <= 60; ++i) {
+    const double omega = 0.3 + (4.0 - 0.3) * static_cast<double>(i) / 60.0;
+    double a = 0.0;
+    double b = 0.0;
+    double rms = 0.0;
+    fit_at(omega, a, b, rms);
+    if (rms < best_rms) {
+      best_rms = rms;
+      best_omega = omega;
+      best_sin = a;
+      best_cos = b;
+    }
+  }
+  double step = 0.06;
+  for (int round = 0; round < 3; ++round) {
+    const double center = best_omega;
+    for (int i = -15; i <= 15; ++i) {
+      const double omega = center + step * static_cast<double>(i) / 15.0;
+      if (omega < 0.2) continue;
+      double a = 0.0;
+      double b = 0.0;
+      double rms = 0.0;
+      fit_at(omega, a, b, rms);
+      if (rms < best_rms) {
+        best_rms = rms;
+        best_omega = omega;
+        best_sin = a;
+        best_cos = b;
+      }
+    }
+    step /= 4.0;
+  }
+
+  const double amplitude = std::hypot(best_sin, best_cos);
+  if (!(amplitude >= kSineMinAmpM) || !(best_rms <= kSineMaxResidualM)) return;
+  state.sinusoid_valid = true;
+  state.sinusoid_ref = ref;
+  state.sinusoid_center = mean;
+  state.sinusoid_axis = axis;
+  state.sinusoid_sin = best_sin;
+  state.sinusoid_cos = best_cos;
+  state.sinusoid_omega = best_omega;
+}
+
+// 正弦模型在参考时刻之后 dt 秒的位置。
+Eigen::Vector3d predictSinusoid(const AimState& state, double dt) {
+  const double w = state.sinusoid_omega;
+  const double s = state.sinusoid_sin * std::sin(w * dt) +
+                   state.sinusoid_cos * std::cos(w * dt);
+  return state.sinusoid_center + state.sinusoid_axis * s;
 }
 
 }  // namespace
@@ -443,6 +603,7 @@ void AimState::reset() {
 
   motion_samples.clear();
   has_motion = false;
+  motion_fit_trusted = false;
   motion_time = TimePoint{};
   motion_position.setZero();
   motion_velocity.setZero();
@@ -669,6 +830,12 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
     motion_velocity.setZero();
     motion_acceleration.setZero();
   }
+  // 运动平稳性：二次拟合可信、速度足够大（不在折返点附近）、加速度小（中段匀速）。
+  // 满足时说明目标在"平直段"，预测误差小，可以把开火门控放宽、射频打满；
+  // 折返/急停时加速度大或速度过零，退回严格门限，只打有把握的弹。
+  const bool smooth_motion =
+      state.motion_fit_trusted && motion_velocity.norm() >= kSmoothMinSpeedMps &&
+      motion_acceleration.norm() <= kSmoothMaxAccelMps2 && !target.centered;
   tel.v_est = motion_velocity.norm();
   tel.a_est = motion_acceleration.norm();
 
@@ -678,10 +845,24 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
   bool solvable = true;
   int iterations = 0;
 
+  // 正弦模型有效时，命中点直接由模型在"子弹到达时刻"求值：
+  // 到达时刻 = now + 飞行时间 + 标定延迟 + 通信延迟。它天然包含换向端的
+  // 减速/折返，不需要再依赖端点上不稳定的瞬时速度。
+  const auto sinusoidAimPoint = [&](double flight) {
+    const TimePoint arrival =
+        now + std::chrono::duration_cast<Clock::duration>(
+                  std::chrono::duration<double>(flight + extraLeadLatencySec() + comm_latency));
+    return predictSinusoid(state, secondsBetween(arrival, state.sinusoid_ref));
+  };
+
   for (iterations = 1; iterations <= kFixpointMaxIterations; ++iterations) {
-    const double tau = anchor_gap + lead_base + flight_time;
-    aim_point = motion_position + motion_velocity * tau +
-                0.5 * motion_acceleration * tau * tau;
+    if (state.sinusoid_valid) {
+      aim_point = sinusoidAimPoint(flight_time);
+    } else {
+      const double tau = anchor_gap + lead_base + flight_time;
+      aim_point = motion_position + motion_velocity * tau +
+                  0.5 * motion_acceleration * tau * tau;
+    }
     const double horizontal = std::hypot(aim_point.x(), aim_point.y());
     // 注意：世界系原点在云台，但"前方"不一定是 +x 轴（仿真里 IMU 稳定系的前方是 -y）。
     // 这里只检查水平距离和数值有效性；目标是否在相机前方已由 PnP 的 tvec.z>0 保证，
@@ -703,9 +884,13 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
 
   if (solvable) {
     // 用收敛后的 t_f 再算一次命中点；弹道对 t_f 的依赖很弱，不需要再迭代。
-    const double tau = anchor_gap + lead_base + flight_time;
-    aim_point = motion_position + motion_velocity * tau +
-                0.5 * motion_acceleration * tau * tau;
+    if (state.sinusoid_valid) {
+      aim_point = sinusoidAimPoint(flight_time);
+    } else {
+      const double tau = anchor_gap + lead_base + flight_time;
+      aim_point = motion_position + motion_velocity * tau +
+                  0.5 * motion_acceleration * tau * tau;
+    }
     const double horizontal = std::hypot(aim_point.x(), aim_point.y());
     const BallisticSolution final_solution =
         solveBallistic(v0, horizontal, aim_point.z(), state.ballistics);
@@ -756,11 +941,12 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
   double yaw_error = 0.0;
   double pitch_error = 0.0;
   bool aligned = inputs.assume_aligned;
+  const double align_tolerance = smooth_motion ? kFireAlignRelaxedRad : kFireAlignRad;
   if (inputs.gimbal.valid) {
     yaw_error = wrapPi(desired_yaw - inputs.gimbal.yaw);
     pitch_error = desired_pitch - inputs.gimbal.pitch;
-    aligned = std::abs(yaw_error) <= kFireAlignRad &&
-              std::abs(pitch_error) <= kFireAlignRad;
+    aligned = std::abs(yaw_error) <= align_tolerance &&
+              std::abs(pitch_error) <= align_tolerance;
     tel.gimbal_yaw_deg = inputs.gimbal.yaw * 180.0 / kPi;
     tel.gimbal_pitch_deg = inputs.gimbal.pitch * 180.0 / kPi;
     tel.yaw_err_deg = yaw_error * 180.0 / kPi;
@@ -772,8 +958,12 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
   tel.aligned = aligned;
 
   const bool target_fresh = !state.coasting && obs_latency <= kShootMaxTargetAgeSec;
-  // 只有本帧有直接观测才开火：TEMP_LOST 时云台继续按模型外推，但不盲射。
-  const bool predicted_ok = state.predicted_streak == 0;
+  // 默认只有直接观测才开火；平稳段允许 1 帧模型外推（单帧 TEMP_LOST 仍可信），
+  // 这样检测偶发丢帧时不会中断火力。
+  const bool predicted_ok =
+      smooth_motion ? state.predicted_streak <= kSmoothPredictedStreak
+                    : state.predicted_streak == 0;
+  tel.smooth = smooth_motion;
   const bool reacquire_ok = !state.has_pending_reacquire;
 
   command.control = true;
