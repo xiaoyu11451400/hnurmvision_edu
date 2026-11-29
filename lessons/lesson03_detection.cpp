@@ -22,7 +22,7 @@ namespace {
 const std::string MODEL_PATH = "model/best.xml";
 // 置信度阈值：装甲板在远处像素少，网络得分偏低，0.65 会大面积漏检；
 // 先降到 0.35 观察命中率，误检交给第四讲的几何/关联筛选处理。
-constexpr float CONF_THRESHOLD = 0.40f;
+constexpr float CONF_THRESHOLD = 0.42f;
 // NMS 阈值：0.4 对重叠装甲板偏严，放到 0.5（同一辆车相邻板 IoU 通常 < 0.5）
 constexpr float NMS_THRESHOLD = 0.5f;
 constexpr int INPUT_W = 640;
@@ -38,6 +38,12 @@ constexpr bool SWAP_RB = true;
 constexpr int VIEW_LINE_THICKNESS = 2;
 constexpr double VIEW_FONT_SCALE = 0.6;
 constexpr int VIEW_FONT_THICKNESS = 2;
+// 角点标记：红色实心圆点（半径随画面尺寸固定，方便看清四角位置）
+constexpr int VIEW_CORNER_RADIUS = 4;
+constexpr int VIEW_CORNER_THICKNESS = cv::FILLED;
+// 角点编号文字：比标签小一号，颜色暗一些，避免盖住装甲板本身
+constexpr double VIEW_CORNER_FONT_SCALE = 0.4;
+constexpr int VIEW_CORNER_FONT_THICKNESS = 1;
 
 // ---------------- 装甲板数字校验（跨板误检兜底） ----------------
 // 所有阈值都用相对比例，避免装甲板远近导致绝对像素阈值失效。
@@ -58,10 +64,9 @@ constexpr double DIGIT_MIN_HEIGHT_RATIO = 0.05;  // 数字高度至少占 ROI �
 constexpr double DIGIT_MAX_HEIGHT_RATIO = 1.0;
 constexpr double DIGIT_MIN_FILL_RATIO = 0.08;    // 轮廓面积 / 外接矩形面积
 constexpr int DIGIT_MIN_HEIGHT_PX = 5;
-// Otsu 失效（过曝 / 几乎全黑）时的固定阈值：比数字亮度低、比底板亮
+// Otsu 失效（过曝 / 几乎全黑）时的固定阈值：比数字亮度低、比底板亮。
+// 仿真渲染的数字灰度只有 70 左右，固定阈值只能当作兜底，不能替代 Otsu。
 constexpr double DIGIT_FIXED_THRESHOLD = 110.0;
-constexpr double DIGIT_MIN_WHITE_RATIO = 0.002;  // 白色像素占比合理区间
-constexpr double DIGIT_MAX_WHITE_RATIO = 0.45;
 
 // ---------------- 模型加载（整个进程只执行一次） ----------------
 // 把 Core / 模型 / InferRequest 封装在一起。
@@ -142,6 +147,16 @@ void drawArmors(cv::Mat& image, const std::vector<Armor>& armors) {
     for (int i = 0; i < 4; ++i) {
       cv::line(image, pts[i], pts[(i + 1) % 4], green, VIEW_LINE_THICKNESS);
     }
+    // 四个角点：红色实心圆 + 序号（1=左上 2=右上 3=右下 4=左下，
+    // 与 Armor.corners 的顺序一致，方便核对 PnP 使用的点序是否正确）
+    const cv::Scalar corner_color(0, 0, 255);
+    for (int i = 0; i < 4; ++i) {
+      cv::circle(image, pts[i], VIEW_CORNER_RADIUS, corner_color, VIEW_CORNER_THICKNESS);
+      const std::string index = std::to_string(i + 1);
+      cv::putText(image, index, cv::Point(pts[i].x + VIEW_CORNER_RADIUS + 2, pts[i].y - 2),
+                  cv::FONT_HERSHEY_SIMPLEX, VIEW_CORNER_FONT_SCALE, corner_color,
+                  VIEW_CORNER_FONT_THICKNESS);
+    }
     // 文字放在左上角点的左上方，保留两位小数
     char label[64];
     std::snprintf(label, sizeof(label), "%d %.2f", armor.class_id, armor.confidence);
@@ -193,13 +208,15 @@ void lesson03_draw_armors(cv::Mat& image, const std::vector<Armor>& armors) {
   if (!image.empty()) drawArmors(image, armors);
 }
 
-// 轻量级数字校验：要求装甲板中间必须有一个白色数字。
+// 轻量级数字校验：要求装甲板中间必须有一个比底板亮的数字（实车画面里是白色灯箱）。
 // roiImg 是已经按角点透视拉正（或直接裁剪）的装甲板局部图。
 // 返回 true 表示找到了符合几何条件的数字；false 说明中间只有黑色缝隙/噪声，
 // 很可能是网络把两块相邻装甲板之间的区域误当成了一块板。
 // 全程只做小尺寸 ROI 上的灰度化、阈值和轮廓分析，耗时在微秒级。
 // reason 非空时写入第一个拒绝原因（调试用），成功时写入 "ok"。
 namespace {
+bool findDigitContour(const cv::Mat& binary, const char** reason);
+
 bool verifyArmorDigitImpl(const cv::Mat& roiImg, const char** reason) {
   const auto fail = [reason](const char* why) {
     if (reason) *reason = why;
@@ -228,29 +245,49 @@ bool verifyArmorDigitImpl(const cv::Mat& roiImg, const char** reason) {
   cv::Mat smoothed;
   cv::GaussianBlur(gray, smoothed, cv::Size(3, 3), 0);
 
-  // ---------------- 2. 二值化 ----------------
-  // Otsu 默认把白色数字变成 255，黑色底板和灯条边缘变成 0。
-  cv::Mat binary;
-  cv::threshold(smoothed, binary, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
-
-  // Otsu 假设直方图双峰。ROI 过曝时它会把大量像素判白，几乎全黑时又会把
-  // 白色像素漏掉；白色占比明显异常时退回固定的稍低阈值（100~120）。
-  const double white_ratio =
-      static_cast<double>(cv::countNonZero(binary)) / static_cast<double>(binary.total());
-  if (white_ratio > DIGIT_MAX_WHITE_RATIO || white_ratio < DIGIT_MIN_WHITE_RATIO) {
-    cv::threshold(smoothed, binary, DIGIT_FIXED_THRESHOLD, 255, cv::THRESH_BINARY);
+  // ---------------- 2/3/4. 二值化 -> 找轮廓 -> 几何校验 ----------------
+  // 数字在仿真和实车画面里的亮度差得很远：实车里数字是灯箱，接近高亮白；
+  // 仿真实测数字灰度只有 70 左右（比两侧灯条的 110~170 还暗）。
+  // 因此这里两套二值化各试一次，任意一套能找到几何合格的数字就通过：
+  //   1) Otsu：正常画面（数字比底板亮、直方图双峰）几乎总能切对；
+  //   2) 固定阈值：ROI 过曝或几乎全黑、Otsu 失效时的兜底。
+  // 注意不能像旧代码那样"先看白色占比再二选一"：小 ROI 里数字加左右灯条
+  // 本来就占接近一半面积，白色占比 0.5 是正常值，旧逻辑会误判成过曝切到
+  // 固定阈值，把 70 灰度的数字整块丢掉，导致移动靶时检测时有时无。
+  cv::Mat otsu_binary;
+  cv::threshold(smoothed, otsu_binary, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
+  const char* otsu_reason = nullptr;
+  if (findDigitContour(otsu_binary, &otsu_reason)) {
+    if (reason) *reason = "ok";
+    return true;
   }
 
-  // ---------------- 3. 找轮廓 ----------------
+  cv::Mat fixed_binary;
+  cv::threshold(smoothed, fixed_binary, DIGIT_FIXED_THRESHOLD, 255, cv::THRESH_BINARY);
+  if (findDigitContour(fixed_binary, nullptr)) {
+    if (reason) *reason = "ok";
+    return true;
+  }
+
+  // 两套都失败：报告 Otsu 路线的原因（通常更能反映真实画面情况）
+  return fail(otsu_reason ? otsu_reason : "no_contour");
+}
+
+// 在二值图上寻找符合几何条件的数字轮廓（验证逻辑的主体）。
+// binary 是 CV_8UC1、非零即"亮"；reason 非空时写入第一个拒绝原因，成功写 "ok"。
+bool findDigitContour(const cv::Mat& binary, const char** reason) {
+  const auto fail = [reason](const char* why) {
+    if (reason) *reason = why;
+    return false;
+  };
   // RETR_EXTERNAL：只要外层轮廓，数字内部的孔洞（0/6/8/9）不用管。
   std::vector<std::vector<cv::Point>> contours;
   cv::findContours(binary, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
 
-  const double roi_w = static_cast<double>(gray.cols);
-  const double roi_h = static_cast<double>(gray.rows);
+  const double roi_w = static_cast<double>(binary.cols);
+  const double roi_h = static_cast<double>(binary.rows);
   const double roi_area = roi_w * roi_h;
 
-  // ---------------- 4. 几何校验 ----------------
   const char* first_reason = nullptr;  // 只用于调试：记录第一个被剔除的原因
   const auto skip = [&first_reason](const char* why) {
     if (!first_reason) first_reason = why;
