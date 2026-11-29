@@ -160,6 +160,9 @@ struct SpinEkf {
   static constexpr double kMinRadiusM = 0.08;
   static constexpr double kMaxRadiusM = 0.45;
   static constexpr double kMaxOmegaRadps = 10.0;
+  // 旋转靶（小陀螺）的平移速度通常很小；速度不可观，若不强约束，
+  // 板位置噪声会被解释成车体平移，中心/速度越跑越远（"飞出去"）。
+  static constexpr double kMaxCenterSpeedMps = 0.80;
 
   Vec9 x = Vec9::Zero();
   Mat9 P = Mat9::Identity();
@@ -214,8 +217,8 @@ struct SpinEkf {
     x(8) = omega;
     P.setZero();
     P.topLeftCorner<3, 3>() = Eigen::Matrix3d::Identity() * (0.05 * 0.05);
-    P.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * 1.0;
-    P(6, 6) = 0.02 * 0.02;  // 半径先验 ±2 cm
+    P.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * (0.15 * 0.15);
+    P(6, 6) = 0.01 * 0.01;  // 半径先验 ±1 cm
     P(7, 7) = 0.05 * 0.05;  // 偏航角由本帧观测给出
     P(8, 8) = 4.0;          // 角速度先验 ±2 rad/s
     initialized = true;

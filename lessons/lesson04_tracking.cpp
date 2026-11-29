@@ -110,8 +110,8 @@ constexpr double kMaxDtSec = 0.5;            // 超过该帧间隔就重置滤�
 // ---------------- 旋转靶 EKF（整车形态） ----------------
 // 状态：[车体中心 c(3), 平移速度 v(3), 半径 r, 车体角 theta, 角速度 omega]
 constexpr double kArmorRadiusM = 0.21;        // 板心到车体中心的水平半径先验，m
-constexpr double kSpinAccelVar = 0.3;         // 车体平移加速度方差 (m/s^2)^2
-constexpr double kSpinRadiusProcessVar = 0.00002;  // 半径随机游走 m^2/s
+constexpr double kSpinAccelVar = 0.1;         // 车体平移加速度方差 (m/s^2)^2
+constexpr double kSpinRadiusProcessVar = 0.000002;  // 半径随机游走 m^2/s
 constexpr double kSpinYawAccelVar = 9.0;      // 偏航角加速度方差 (rad/s^2)^2
 constexpr double kSpinExitOmega = 0.35;       // 判定"转停"的角速度门限 rad/s
 constexpr int kSpinExitFrames = 30;           // 连续转停多少帧切回平移模型
@@ -134,7 +134,7 @@ constexpr double kSpinPrimaryLostSec = 0.35;
 constexpr double kSpinNoSwitchExitSec = 2.20;
 // 选择新主板时，候选板至少要有这么多"正对程度"（法线与视线夹角余弦）。
 constexpr double kSpinPrimaryMinFacing = 0.25;
-constexpr double kSpinOmegaMaxEstimate = 6.0;  // 换板间隔估计的角速度上限 rad/s
+constexpr double kSpinOmegaMaxEstimate = 3.5;  // 换板间隔估计的角速度上限 rad/s
 constexpr double kObservedOmegaAlpha = 0.2;   // 平移模式下角速度 EMA 系数
 constexpr double kObservedOmegaMaxStep = 0.5; // 单帧方位角变化超过该值不参与角速度估计
 // 换板判定：板心位置相对滤波预测的跳变超过该值。
@@ -262,7 +262,7 @@ bool plateHealthy(const PlateEkf& ekf) {
   if (!ekf.initialized) return true;
   if (!ekf.x.allFinite() || !ekf.P.allFinite()) return false;
   if (!(ekf.position().norm() <= kMaxFilteredRangeM)) return false;
-  if (!(ekf.velocity().norm() <= kMaxVelocityMps)) return false;
+  if (!(ekf.velocity().norm() <= SpinEkf::kMaxCenterSpeedMps)) return false;
   return true;
 }
 
@@ -271,7 +271,7 @@ bool spinHealthy(const SpinEkf& ekf) {
   if (!ekf.initialized) return true;
   if (!ekf.x.allFinite() || !ekf.P.allFinite()) return false;
   if (!(ekf.center().norm() <= kMaxFilteredRangeM)) return false;
-  if (!(ekf.velocity().norm() <= kMaxVelocityMps)) return false;
+  if (!(ekf.velocity().norm() <= SpinEkf::kMaxCenterSpeedMps)) return false;
   if (!(ekf.radius() >= SpinEkf::kMinRadiusM && ekf.radius() <= SpinEkf::kMaxRadiusM)) {
     return false;
   }
@@ -295,9 +295,10 @@ void clampPlateVelocity(PlateEkf& ekf) {
 void clampSpinVelocity(SpinEkf& ekf) {
   Eigen::Vector3d v = ekf.velocity();
   const double speed = v.norm();
-  if (!(speed <= kMaxVelocityMps)) {
+  const double limit = SpinEkf::kMaxCenterSpeedMps;
+  if (!(speed <= limit)) {
     if (speed > 0.0 && std::isfinite(speed)) {
-      v *= kMaxVelocityMps / speed;
+      v *= limit / speed;
       ekf.x.segment<3>(3) = v;
     } else {
       ekf.x.segment<3>(3).setZero();
@@ -1702,6 +1703,8 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
       const double sign = state.spin_yaw_rate_ema >= 0.0 ? 1.0 : -1.0;
       state.omega_obs = sign * std::abs(state.omega_obs);
     }
+    state.omega_obs = std::clamp(state.omega_obs, -kSpinOmegaMaxEstimate,
+                                 kSpinOmegaMaxEstimate);
     // omega 作为强先验写回：把 theta/omega 的互协方差清零，
     // 后续位置更新只修正 theta/中心/半径，不再间接改动 omega。
     state.spin.x(8) = state.omega_obs;
@@ -2364,6 +2367,14 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
   // TEMP_LOST 时位置由模型外推；第五讲可以继续跟随，但会限制盲射时间。
   target.predicted = state.phase == TrackPhase::kTempLost;
   if (state.model == TrackModel::kSpin) {
+    // 把整车状态一并交给第五讲：命中时刻的板位置/朝向需要 theta+omega*dt，
+    // 只给单板位置和切线速度会让圆弧被直线外推（约 4 cm 量级误差）。
+    target.spin_valid = state.spin.initialized;
+    target.spin_center = state.spin.center();
+    target.spin_center_velocity = state.spin.velocity();
+    target.spin_radius = state.spin.radius();
+    target.spin_theta = state.spin.theta();
+    target.spin_omega = state.spin.omega();
     if (state.aim_center) {
       // 旋转过快 / 没有可正面命中的板：先瞄准旋转中心，等下一块板转入。
       target.position = state.spin.center();

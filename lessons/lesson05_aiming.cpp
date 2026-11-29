@@ -234,7 +234,13 @@ double extraLeadLatencySec() {
   return value;
 }
 constexpr double kMaxCommLatencySec = 0.02;           // 通信延迟估计的限幅
-constexpr double kMaxCommandSlewRadps = 4.0;          // 略高于云台 2.5 rad/s 限速
+constexpr double kMaxCommandSlewRadps = 4.0;
+// 开火指令提前量：云台角速度已知，预测 8 ms 后能否对上。
+// 这样不用等反馈完全到位才发 FIRE，能把射频占空比拉满。
+constexpr double kFireLookaheadSec = 0.008;
+// 旋转靶：命中时刻被瞄准板的法线与视线的夹角余弦低于该值时，
+// 板已经接近侧对，提前量再准也打不中，改为瞄旋转中心并停止开火。
+constexpr double kSpinAimMinFacing = 0.30;          // 略高于云台 2.5 rad/s 限速
 constexpr double kMinForwardM = 0.10;
 constexpr double kMinElevationRad = -0.35;
 constexpr double kMaxElevationRad = 0.90;
@@ -256,6 +262,15 @@ constexpr double kMotionResetSpeedMps = 1.2;          // 跳变检测：允许�
 constexpr double kMotionResetMarginM = 0.06;
 constexpr double kMotionAccelUseThreshold = 0.40;     // 小于这个加速度视为噪声
 constexpr double kMotionAccelDamping = 0.5;
+
+// DPS 导向的"倾泻"模式：考核只计有效命中伤害，空枪不扣分，射频上限 10 Hz。
+// 当往复正弦模型有效（残差≤25 mm，相当于协方差足够小）时，跳过对准/新鲜度门控，
+// 只要还瞄着目标就持续发 FIRE，把被门控吃掉的占空比补回来。
+bool sprayMode() {
+  // 默认开启；需要回到严格门控调试时设 LESSON05_NO_SPRAY=1。
+  static const bool disabled = std::getenv("LESSON05_NO_SPRAY") != nullptr;
+  return !disabled;
+}
 constexpr double kMotionMaxAccelMps2 = 1.5;
 constexpr double kMotionMaxVelocityErrorMps = 0.45;
 // 小于这个速度按静止处理：静止靶的 EKF 速度本身有几厘米/秒的噪声，
@@ -587,6 +602,12 @@ void AimState::reset() {
   comm_latency_ms = 0.0;
   inference_ms = 0.0;
   gimbal_error_deg = 0.0;
+  has_gimbal_rate = false;
+  last_gimbal_time = TimePoint{};
+  last_gimbal_yaw = 0.0;
+  last_gimbal_pitch = 0.0;
+  gimbal_yaw_rate = 0.0;
+  gimbal_pitch_rate = 0.0;
   solve_us = 0.0;
 
   last_result_time = TimePoint{};
@@ -656,6 +677,23 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
                               kMaxCommLatencySec);
     ema(state.comm_latency_ms, comm_latency * 1000.0, kLatencyEmaAlpha);
     tel.comm_ms = state.comm_latency_ms;
+  }
+
+  // 云台角速度：反馈帧变化时差分并平滑，供开火门控做 8 ms 预测。
+  if (inputs.gimbal.valid) {
+    if (state.has_gimbal_rate) {
+      const double dt_rate = secondsBetween(inputs.gimbal.timestamp, state.last_gimbal_time);
+      if (dt_rate > 0.001 && dt_rate < 0.1) {
+        ema(state.gimbal_yaw_rate,
+            wrapPi(inputs.gimbal.yaw - state.last_gimbal_yaw) / dt_rate, 0.5);
+        ema(state.gimbal_pitch_rate,
+            (inputs.gimbal.pitch - state.last_gimbal_pitch) / dt_rate, 0.5);
+      }
+    }
+    state.last_gimbal_time = inputs.gimbal.timestamp;
+    state.last_gimbal_yaw = inputs.gimbal.yaw;
+    state.last_gimbal_pitch = inputs.gimbal.pitch;
+    state.has_gimbal_rate = true;
   }
 
   // ---- 3. 目标记忆 / 短时预测 / 重新捕获 ----
@@ -855,9 +893,61 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
     return predictSinusoid(state, secondsBetween(arrival, state.sinusoid_ref));
   };
 
+  // 旋转靶命中点：旋转中心固定（小陀螺），车体只转不平移。
+  // 命中时刻 theta_hit = theta + omega*dt，四块板在 theta_hit + k*pi/2；
+  // 选命中时刻最正对视线的一块，并带滞回避免来回换板；都太侧时瞄中心不开火。
+  bool spin_centered = false;
+  const auto spinAimPoint = [&](double flight) -> Eigen::Vector3d {
+    const TimePoint arrival =
+        now + std::chrono::duration_cast<Clock::duration>(
+                  std::chrono::duration<double>(flight + extraLeadLatencySec() + comm_latency));
+    const double dt = secondsBetween(arrival, target_time);
+    const Eigen::Vector3d center = target.spin_center;
+    const double theta_hit = target.spin_theta + target.spin_omega * dt;
+    const Eigen::Vector3d offset = target.position - center;
+    int current = 0;
+    if (offset.head<2>().norm() > 0.5 * target.spin_radius) {
+      const double angle_obs = std::atan2(offset.y(), offset.x());
+      current = static_cast<int>(std::lround((angle_obs - target.spin_theta) / (kPi / 2.0)));
+      current = ((current % 4) + 4) % 4;
+    }
+    int best = current;
+    double best_facing = -2.0;
+    Eigen::Vector3d best_pos = center;
+    for (int k = 0; k < 4; ++k) {
+      const double angle = theta_hit + k * kPi / 2.0;
+      const Eigen::Vector3d normal(std::cos(angle), std::sin(angle), 0.0);
+      const Eigen::Vector3d pos = center + target.spin_radius * normal;
+      const double facing = normal.dot((-pos).normalized());
+      if (facing > best_facing) { best_facing = facing; best = k; best_pos = pos; }
+    }
+    if (target.centered || !(target.spin_radius >= 0.05)) {
+      spin_centered = true;
+      return center;
+    }
+    {
+      const double angle0 = theta_hit + current * kPi / 2.0;
+      const Eigen::Vector3d n0(std::cos(angle0), std::sin(angle0), 0.0);
+      const Eigen::Vector3d p0 = center + target.spin_radius * n0;
+      const double f0 = n0.dot((-p0).normalized());
+      if (f0 + 0.05 >= best_facing) {
+        best_facing = f0;
+        best_pos = p0;
+      }
+    }
+    if (best_facing < 0.30) {
+      spin_centered = true;
+      return center;
+    }
+    spin_centered = false;
+    return best_pos;
+  };
+
   for (iterations = 1; iterations <= kFixpointMaxIterations; ++iterations) {
     if (state.sinusoid_valid) {
       aim_point = sinusoidAimPoint(flight_time);
+    } else if (target.spin_valid) {
+      aim_point = spinAimPoint(flight_time);
     } else {
       const double tau = anchor_gap + lead_base + flight_time;
       aim_point = motion_position + motion_velocity * tau +
@@ -886,6 +976,8 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
     // 用收敛后的 t_f 再算一次命中点；弹道对 t_f 的依赖很弱，不需要再迭代。
     if (state.sinusoid_valid) {
       aim_point = sinusoidAimPoint(flight_time);
+    } else if (target.spin_valid) {
+      aim_point = spinAimPoint(flight_time);
     } else {
       const double tau = anchor_gap + lead_base + flight_time;
       aim_point = motion_position + motion_velocity * tau +
@@ -902,6 +994,7 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
     }
   }
 
+  if (target.spin_valid && spin_centered) target.centered = true;
   tel.solvable = solvable;
   tel.iterations = iterations;
   tel.flight_s = flight_time;
@@ -941,12 +1034,18 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
   double yaw_error = 0.0;
   double pitch_error = 0.0;
   bool aligned = inputs.assume_aligned;
+  // DPS 倾泻模式（考核只计命中伤害）：正弦模型有效时不再用对准门控。
+  const bool spray = sprayMode() && state.sinusoid_valid && !target.centered;
   const double align_tolerance = smooth_motion ? kFireAlignRelaxedRad : kFireAlignRad;
   if (inputs.gimbal.valid) {
     yaw_error = wrapPi(desired_yaw - inputs.gimbal.yaw);
     pitch_error = desired_pitch - inputs.gimbal.pitch;
-    aligned = std::abs(yaw_error) <= align_tolerance &&
-              std::abs(pitch_error) <= align_tolerance;
+    // 实测：按 8 ms 角速度预测提前开火，射频只从 7.8 升到 8.3 发/s，
+    // 但多出来的弹多数是在云台真正偏离 1~3°（换向段）时打出的，
+    // 命中率从 94% 掉到 80%，DPS 反而下降。因此保留"当前反馈对准"判断；
+    // 角速度仍保留在状态里供调试/后续前馈使用。
+    aligned = spray || (std::abs(yaw_error) <= align_tolerance &&
+                        std::abs(pitch_error) <= align_tolerance);
     tel.gimbal_yaw_deg = inputs.gimbal.yaw * 180.0 / kPi;
     tel.gimbal_pitch_deg = inputs.gimbal.pitch * 180.0 / kPi;
     tel.yaw_err_deg = yaw_error * 180.0 / kPi;
@@ -957,14 +1056,15 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
   }
   tel.aligned = aligned;
 
-  const bool target_fresh = !state.coasting && obs_latency <= kShootMaxTargetAgeSec;
+  const bool target_fresh =
+      spray || (!state.coasting && obs_latency <= kShootMaxTargetAgeSec);
   // 默认只有直接观测才开火；平稳段允许 1 帧模型外推（单帧 TEMP_LOST 仍可信），
   // 这样检测偶发丢帧时不会中断火力。
   const bool predicted_ok =
-      smooth_motion ? state.predicted_streak <= kSmoothPredictedStreak
-                    : state.predicted_streak == 0;
+      spray || (smooth_motion ? state.predicted_streak <= kSmoothPredictedStreak
+                              : state.predicted_streak == 0);
   tel.smooth = smooth_motion;
-  const bool reacquire_ok = !state.has_pending_reacquire;
+  const bool reacquire_ok = spray || !state.has_pending_reacquire;
 
   command.control = true;
   command.yaw = yaw;

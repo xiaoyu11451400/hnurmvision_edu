@@ -18,6 +18,9 @@ namespace {
 using rclcpp::SensorDataQoS;
 
 constexpr int kSpinTimeoutMs = 10;
+// 注：曾尝试按"图像时间戳 - 30 ms"取云台姿态来补偿内容滞后，实测命中率
+// 94% -> 85%、DPS 73.6 -> 61.3，说明仿真器的时间戳与内容基本对齐，
+// 额外延迟反而造成系统性过提前。保留按时间戳取姿态。
 constexpr double kDegToRad = kPi / 180.0;
 constexpr double kRadToDeg = 180.0 / kPi;
 constexpr double kMaxInputAgeSec = 0.2;  // 输入过期阈值

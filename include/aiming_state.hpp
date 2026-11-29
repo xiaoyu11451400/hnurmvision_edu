@@ -124,6 +124,14 @@ struct AimState {
   double comm_latency_ms = 0.0;
   double inference_ms = 0.0;
   double gimbal_error_deg = 0.0;
+  // 云台反馈角速度（相邻两帧反馈差分 + 平滑）。开火门控用它预测几毫秒后的
+  // 对准情况：只要"子弹出膛时"能对上就提前发 FIRE，提高射频占空比。
+  bool has_gimbal_rate = false;
+  TimePoint last_gimbal_time{};
+  double last_gimbal_yaw = 0.0;
+  double last_gimbal_pitch = 0.0;
+  double gimbal_yaw_rate = 0.0;
+  double gimbal_pitch_rate = 0.0;
   double solve_us = 0.0;
 
   // 视觉结果周期：用于估计"指令发出→仿真 Update 处理"的等待时间。

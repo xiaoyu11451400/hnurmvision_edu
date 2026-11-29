@@ -76,6 +76,15 @@ struct Target {
   // 旋转靶太快 / 没有可命中板时，第四讲输出的是旋转中心而不是某块板；
   // 此时云台可以跟中心等待，但不应开火。
   bool centered = false;
+
+  // 旋转靶整车状态（仅 spin 模式有效）。第五讲用它在命中时刻沿圆弧预测
+  // 被瞄准板的真实位置，而不是沿当前切线做直线外推。
+  bool spin_valid = false;
+  Eigen::Vector3d spin_center = Eigen::Vector3d::Zero();
+  Eigen::Vector3d spin_center_velocity = Eigen::Vector3d::Zero();
+  double spin_radius = 0.0;
+  double spin_theta = 0.0;
+  double spin_omega = 0.0;
 };
 
 // 第五讲输出：绝对角使用 rad，IO 边界统一转换单位和方向。
