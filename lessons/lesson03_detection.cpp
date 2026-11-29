@@ -22,7 +22,7 @@ namespace {
 const std::string MODEL_PATH = "model/best.xml";
 // 置信度阈值：装甲板在远处像素少，网络得分偏低，0.65 会大面积漏检；
 // 先降到 0.35 观察命中率，误检交给第四讲的几何/关联筛选处理。
-constexpr float CONF_THRESHOLD = 0.35f;
+constexpr float CONF_THRESHOLD = 0.40f;
 // NMS 阈值：0.4 对重叠装甲板偏严，放到 0.5（同一辆车相邻板 IoU 通常 < 0.5）
 constexpr float NMS_THRESHOLD = 0.5f;
 constexpr int INPUT_W = 640;
@@ -38,6 +38,30 @@ constexpr bool SWAP_RB = true;
 constexpr int VIEW_LINE_THICKNESS = 2;
 constexpr double VIEW_FONT_SCALE = 0.6;
 constexpr int VIEW_FONT_THICKNESS = 2;
+
+// ---------------- 装甲板数字校验（跨板误检兜底） ----------------
+// 所有阈值都用相对比例，避免装甲板远近导致绝对像素阈值失效。
+// 以下阈值整体放宽：原来的参数在真实画面上会把正常装甲板全部误杀，
+// 先保证召回，误检再交给后面讲的几何/关联筛选处理。
+constexpr double DIGIT_MIN_AREA_RATIO = 0.001;   // 数字外接矩形至少占 ROI 的 0.1%
+// 远处小 ROI（十几像素高）里数字常占整板高度、面积接近 40%；原来的 35%
+// 会误杀这类正常目标。放到 90% 后仍能挡住几乎铺满 ROI 的整块板/外框轮廓。
+constexpr double DIGIT_MAX_AREA_RATIO = 0.90;
+constexpr double DIGIT_CENTER_MIN_X = 0.20;      // 数字中心 X 落在中间 60% 区域
+constexpr double DIGIT_CENTER_MAX_X = 0.80;
+constexpr double DIGIT_MIN_ASPECT = 0.5;         // 高宽比：透视/倾斜时数字可能偏扁
+constexpr double DIGIT_MAX_ASPECT = 10.0;        // 排除过细的竖线噪点
+constexpr double DIGIT_MIN_HEIGHT_RATIO = 0.05;  // 数字高度至少占 ROI 的 5%
+// 远处目标拉正后的 ROI 只有十几像素高，数字常常顶满整条板（高度占比接近 100%），
+// 原来的 0.98 会把这类正常检测全部误杀。整块板本身由面积上限（35%）兜住，
+// 这里不再限制最大高度。
+constexpr double DIGIT_MAX_HEIGHT_RATIO = 1.0;
+constexpr double DIGIT_MIN_FILL_RATIO = 0.08;    // 轮廓面积 / 外接矩形面积
+constexpr int DIGIT_MIN_HEIGHT_PX = 5;
+// Otsu 失效（过曝 / 几乎全黑）时的固定阈值：比数字亮度低、比底板亮
+constexpr double DIGIT_FIXED_THRESHOLD = 110.0;
+constexpr double DIGIT_MIN_WHITE_RATIO = 0.002;  // 白色像素占比合理区间
+constexpr double DIGIT_MAX_WHITE_RATIO = 0.45;
 
 // ---------------- 模型加载（整个进程只执行一次） ----------------
 // 把 Core / 模型 / InferRequest 封装在一起。
@@ -127,12 +151,178 @@ void drawArmors(cv::Mat& image, const std::vector<Armor>& armors) {
   }
 }
 
+// ---------------- 按角点把装甲板透视拉正 ----------------
+// kpts 是模型输出的 4 个关键点，顺序为 左上、左下、右下、右上（letterbox 坐标系）。
+// 输出统一为左上、右上、右下、左下的矩形 ROI，供 verifyArmorDigit 使用。
+// 边长按原四边形估计；过大的装甲板等比缩小，保证校验始终在很小的图上进行。
+cv::Mat warpArmorRoi(const cv::Mat& image, const std::array<cv::Point2f, 4>& kpts) {
+  constexpr float kMaxSide = 160.f;  // 拉正后的最长边上限（像素）
+  constexpr float kMinSide = 8.f;    // 低于此尺寸数字只有几个像素，校验没有意义
+
+  const auto dist = [](const cv::Point2f& a, const cv::Point2f& b) {
+    return static_cast<float>(cv::norm(a - b));
+  };
+  // 上边 0-3、下边 1-2、左边 0-1、右边 3-2 取平均，抵消轻微透视误差
+  const float width = 0.5f * (dist(kpts[0], kpts[3]) + dist(kpts[1], kpts[2]));
+  const float height = 0.5f * (dist(kpts[0], kpts[1]) + dist(kpts[3], kpts[2]));
+  if (width < kMinSide || height < kMinSide) return cv::Mat();
+
+  // 只缩小不放大，且宽高用同一比例，避免长宽比被改变
+  const float scale = std::min(1.f, kMaxSide / std::max(width, height));
+  const int dst_w = std::max(cvRound(width * scale), 1);
+  const int dst_h = std::max(cvRound(height * scale), 1);
+
+  // 模型关键点顺序是 左上、左下、右下、右上；目标矩形要求 左上、右上、右下、左下
+  const std::vector<cv::Point2f> src = {kpts[0], kpts[3], kpts[2], kpts[1]};
+  const std::vector<cv::Point2f> dst = {
+      cv::Point2f(0.f, 0.f),
+      cv::Point2f(static_cast<float>(dst_w - 1), 0.f),
+      cv::Point2f(static_cast<float>(dst_w - 1), static_cast<float>(dst_h - 1)),
+      cv::Point2f(0.f, static_cast<float>(dst_h - 1))};
+
+  cv::Mat roi;
+  cv::warpPerspective(image, roi, cv::getPerspectiveTransform(src, dst), cv::Size(dst_w, dst_h),
+                      cv::INTER_LINEAR);
+  return roi;
+}
+
 }  // namespace
 
 // 在第二讲订阅到的原始相机图像上原地绘制；由 main 调用，绘制后仍在原显示窗口输出。
 void lesson03_draw_armors(cv::Mat& image, const std::vector<Armor>& armors) {
   if (!image.empty()) drawArmors(image, armors);
 }
+
+// 轻量级数字校验：要求装甲板中间必须有一个白色数字。
+// roiImg 是已经按角点透视拉正（或直接裁剪）的装甲板局部图。
+// 返回 true 表示找到了符合几何条件的数字；false 说明中间只有黑色缝隙/噪声，
+// 很可能是网络把两块相邻装甲板之间的区域误当成了一块板。
+// 全程只做小尺寸 ROI 上的灰度化、阈值和轮廓分析，耗时在微秒级。
+// reason 非空时写入第一个拒绝原因（调试用），成功时写入 "ok"。
+namespace {
+bool verifyArmorDigitImpl(const cv::Mat& roiImg, const char** reason) {
+  const auto fail = [reason](const char* why) {
+    if (reason) *reason = why;
+    return false;
+  };
+  // 过于细小的 ROI 没有足够的像素容纳数字，直接判负。
+  if (roiImg.empty() || roiImg.cols < 8 || roiImg.rows < 8) return fail("tiny_roi");
+
+  // ---------------- 1. 灰度化 ----------------
+  cv::Mat gray;
+  if (roiImg.channels() == 3) {
+    cv::cvtColor(roiImg, gray, cv::COLOR_BGR2GRAY);
+  } else if (roiImg.channels() == 4) {
+    cv::cvtColor(roiImg, gray, cv::COLOR_BGRA2GRAY);
+  } else {
+    gray = roiImg;
+  }
+  if (gray.depth() != CV_8U) {
+    cv::Mat gray8;
+    gray.convertTo(gray8, CV_8U);
+    gray = gray8;
+  }
+
+  // 3x3 高斯模糊：抹掉灯条边缘的锯齿和传感器噪点，避免它们被当成轮廓。
+  // 核很小，不会把数字笔画糊掉。
+  cv::Mat smoothed;
+  cv::GaussianBlur(gray, smoothed, cv::Size(3, 3), 0);
+
+  // ---------------- 2. 二值化 ----------------
+  // Otsu 默认把白色数字变成 255，黑色底板和灯条边缘变成 0。
+  cv::Mat binary;
+  cv::threshold(smoothed, binary, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
+
+  // Otsu 假设直方图双峰。ROI 过曝时它会把大量像素判白，几乎全黑时又会把
+  // 白色像素漏掉；白色占比明显异常时退回固定的稍低阈值（100~120）。
+  const double white_ratio =
+      static_cast<double>(cv::countNonZero(binary)) / static_cast<double>(binary.total());
+  if (white_ratio > DIGIT_MAX_WHITE_RATIO || white_ratio < DIGIT_MIN_WHITE_RATIO) {
+    cv::threshold(smoothed, binary, DIGIT_FIXED_THRESHOLD, 255, cv::THRESH_BINARY);
+  }
+
+  // ---------------- 3. 找轮廓 ----------------
+  // RETR_EXTERNAL：只要外层轮廓，数字内部的孔洞（0/6/8/9）不用管。
+  std::vector<std::vector<cv::Point>> contours;
+  cv::findContours(binary, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+
+  const double roi_w = static_cast<double>(gray.cols);
+  const double roi_h = static_cast<double>(gray.rows);
+  const double roi_area = roi_w * roi_h;
+
+  // ---------------- 4. 几何校验 ----------------
+  const char* first_reason = nullptr;  // 只用于调试：记录第一个被剔除的原因
+  const auto skip = [&first_reason](const char* why) {
+    if (!first_reason) first_reason = why;
+  };
+  for (const std::vector<cv::Point>& contour : contours) {
+    const cv::Rect box = cv::boundingRect(contour);
+    if (box.width <= 0 || box.height <= 0) {
+      skip("empty_box");
+      continue;
+    }
+
+    // 高宽比：数字是竖长的，扁平的横向亮边（灯条、装甲板外框）在这里被剔除。
+    const double aspect = static_cast<double>(box.height) / box.width;
+    if (aspect < DIGIT_MIN_ASPECT || aspect > DIGIT_MAX_ASPECT) {
+      skip("aspect");
+      continue;
+    }
+
+    // 面积：太小是噪点，太大是灯条或整块装甲板。
+    const double box_area = static_cast<double>(box.width) * box.height;
+    if (box.height < DIGIT_MIN_HEIGHT_PX) {
+      skip("height_px");
+      continue;
+    }
+    if (box_area < roi_area * DIGIT_MIN_AREA_RATIO) {
+      skip("area_min");
+      continue;
+    }
+    if (box_area > roi_area * DIGIT_MAX_AREA_RATIO) {
+      skip("area_max");
+      continue;
+    }
+
+    // 高度占比：数字应明显高于噪点，又不能几乎占满整板。
+    const double height_ratio = box.height / roi_h;
+    if (height_ratio < DIGIT_MIN_HEIGHT_RATIO) {
+      skip("height_ratio_min");
+      continue;
+    }
+    if (height_ratio > DIGIT_MAX_HEIGHT_RATIO) {
+      skip("height_ratio_max");
+      continue;
+    }
+
+    // 位置：真正的数字一定在图像正中间。跨板错位框的中间是两块板之间的
+    // 黑色缝隙；即使左右灯条边缘被二值化成白色，它们的中心也不在中间区间。
+    const double center_x = box.x + box.width * 0.5;
+    if (center_x < roi_w * DIGIT_CENTER_MIN_X) {
+      skip("center_x_min");
+      continue;
+    }
+    if (center_x > roi_w * DIGIT_CENTER_MAX_X) {
+      skip("center_x_max");
+      continue;
+    }
+
+    // 填充率：数字笔画应占外接矩形的大半；细线条噪声只占很小一部分。
+    const double fill_ratio = cv::contourArea(contour) / box_area;
+    if (fill_ratio < DIGIT_MIN_FILL_RATIO) {
+      skip("fill_ratio");
+      continue;
+    }
+
+    if (reason) *reason = "ok";
+    return true;
+  }
+
+  return fail(first_reason ? first_reason : "no_contour");
+}
+}  // namespace
+
+bool verifyArmorDigit(const cv::Mat& roiImg) { return verifyArmorDigitImpl(roiImg, nullptr); }
 
 // 第三讲：装甲板检测
 // 输入：不可修改的 CV_8UC3 BGR 图像。
@@ -204,6 +394,7 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image) {
   float debug_top_score = 0.f;
   int debug_top_class = -1;
   int debug_above_threshold = 0;
+  int debug_digit_rejected = 0;
 
   for (int i = 0; i < num_boxes; ++i) {
     // 索引 4 起是各类别分数（单类别模型时索引 4 就是置信度）。
@@ -238,6 +429,30 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image) {
     // 索引 kpt_offset ~ kpt_offset+7 是 4 个关键点的 x,y
     for (int k = 0; k < NUM_KEYPOINTS; ++k) {
       d.kpts[k] = cv::Point2f(at(det.kpt_offset + 2 * k, i), at(det.kpt_offset + 2 * k + 1, i));
+    }
+
+    // ---------------- 跨板误检兜底：装甲板中间必须有白色数字 ----------------
+    // 用关键点把检测框透视拉正后做轻量几何校验。返回 false 说明中间只有
+    // 两块装甲板之间的黑色缝隙，是典型的跨板误检，直接丢弃（不再参与 NMS）。
+    // 目标太远时 ROI 太小（warpArmorRoi 返回空），数字只有几个像素、校验不可靠，
+    // 此时放行而不是误杀，避免丢失远处目标。
+    const cv::Mat armor_roi = warpArmorRoi(letterboxed, d.kpts);
+    const char* reject_reason = nullptr;
+    if (!armor_roi.empty() && !verifyArmorDigitImpl(armor_roi, debug ? &reject_reason : nullptr)) {
+      if (debug) {
+        ++debug_digit_rejected;
+        // 调试：把前若干个被拒的 ROI 存下来，方便肉眼确认是不是校验本身误杀。
+        static int dumped = 0;
+        if (dumped < 40) {
+          char path[96];
+          std::snprintf(path, sizeof(path), "/tmp/lesson03_roi_%02d_%s.png", dumped++,
+                        reject_reason ? reject_reason : "unknown");
+          cv::imwrite(path, armor_roi);
+          std::fprintf(stderr, "[lesson03][dbg]   reject roi=%dx%d reason=%s\n", armor_roi.cols,
+                       armor_roi.rows, reject_reason ? reject_reason : "unknown");
+        }
+      }
+      continue;
     }
     detections.push_back(d);
   }
@@ -306,9 +521,10 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image) {
   if (debug) {
     // 每帧一行：最高原始分/类别、过阈值框数、NMS 后框数
     std::fprintf(stderr,
-                 "[lesson03][dbg] top_score=%.3f top_class=%d above_thr(%d)=%d nms_kept=%d\n",
-                 debug_top_score, debug_top_class, static_cast<int>(CONF_THRESHOLD),
-                 debug_above_threshold, static_cast<int>(keep.size()));
+                 "[lesson03][dbg] top_score=%.3f top_class=%d above_thr(%.2f)=%d "
+                 "digit_rejected=%d nms_kept=%d\n",
+                 debug_top_score, debug_top_class, static_cast<double>(CONF_THRESHOLD),
+                 debug_above_threshold, debug_digit_rejected, static_cast<int>(keep.size()));
     for (const Armor& armor : armors) {
       std::fprintf(stderr, "[lesson03][dbg]   armor class=%d score=%.3f large=%d\n",
                    armor.class_id, armor.confidence, static_cast<int>(armor.large_armor));
