@@ -15,6 +15,7 @@
 #include <tf2_msgs/msg/tf_message.hpp>
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -31,6 +32,10 @@ struct IoContext {
   void write(const Command& command);
   void close();
 
+  // 最新云台反馈（线程安全）。第五讲控制线程用它做云台响应/对准门控；
+  // 时间戳用于估计通信延迟。
+  GimbalState gimbal_state() const;
+
  private:
   using ImageMsg = sensor_msgs::msg::Image;
   using RecvMsg = hnurm_interfaces::msg::VisionRecvData;
@@ -41,6 +46,19 @@ struct IoContext {
   void on_feedback(RecvMsg::ConstSharedPtr msg);
   void on_tf(TfMsg::ConstSharedPtr msg);
   void publish_stop();
+
+  // 云台反馈历史。图像时间戳与反馈时间戳各自独立，`read()` 里按图像时刻
+  // 插值取姿态，而不是直接用"最新"反馈：云台跟踪目标时一直在转，若用比
+  // 图像晚 30~50 ms 的姿态去把相机系观测转到世界系，会让运动目标的世界位置
+  // 被额外旋转几度（3 m 处可达十几厘米），在换向/大幅机动时会污染 EKF 速度。
+  struct GimbalSample {
+    TimePoint time{};
+    double yaw_deg = 0.0;
+    double pitch_deg = 0.0;
+    double roll_deg = 0.0;
+  };
+  bool gimbalAt(TimePoint t, double& yaw_deg, double& pitch_deg, double& roll_deg) const;
+  std::deque<GimbalSample> gimbal_history_;
 
   rclcpp::Context::SharedPtr context_;
   rclcpp::Node::SharedPtr node_;

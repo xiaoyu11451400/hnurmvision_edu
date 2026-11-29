@@ -13,6 +13,12 @@ struct Config {
       0, 0.4226182617, 0.9063077870, -1, 0, 0,
       0, -0.9063077870, 0.4226182617};
   std::array<double, 3> camera_to_gimbal_translation{0, 0, 0};
+
+  // 第五讲弹道模型（可选）。仿真 config.toml 当前 aerodynamics.enabled=false，
+  // 所以默认是真空模型；打开空气阻力时把 drag_enabled 置 true。
+  double ballistics_gravity = 9.81;
+  bool ballistics_drag = false;
+  double ballistics_drag_k = 0.0;  // 1/m
 };
 Config load_config(const std::string& path);
 CameraCalibration load_calibration(const Config& config);

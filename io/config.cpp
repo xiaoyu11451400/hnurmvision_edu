@@ -28,6 +28,15 @@ Config load_config(const std::string& path) {
   read_array(y, "distort_coeffs", c.distort_coeffs);
   read_array(y, "R_camera2gimbal", c.camera_to_gimbal);
   read_array(y, "t_camera2gimbal", c.camera_to_gimbal_translation);
+  if (const auto ballistics = y["ballistics"]) {
+    if (ballistics["gravity"]) c.ballistics_gravity = ballistics["gravity"].as<double>();
+    if (ballistics["drag_enabled"]) c.ballistics_drag = ballistics["drag_enabled"].as<bool>();
+    if (ballistics["drag_k"]) c.ballistics_drag_k = ballistics["drag_k"].as<double>();
+    if (!std::isfinite(c.ballistics_gravity) || c.ballistics_gravity <= 0.0 ||
+        !std::isfinite(c.ballistics_drag_k) || c.ballistics_drag_k < 0.0) {
+      throw std::runtime_error("配置项 ballistics 含无效数值");
+    }
+  }
   if (c.camera_matrix[0] <= 0 || c.camera_matrix[4] <= 0 ||
       std::abs(c.camera_matrix[8] - 1.0) > 1e-9)
     throw std::runtime_error("无效的仿真 IO 配置");

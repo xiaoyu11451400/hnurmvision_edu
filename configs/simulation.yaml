@@ -8,6 +8,16 @@ camera_matrix: [1303.6753236814714, 0.0, 720.0,
                 0.0, 0.0, 1.0]
 distort_coeffs: [0.0, 0.0, 0.0, 0.0, 0.0]
 
+# 第五讲弹道模型。
+# 仿真器 config.toml 中 [projectile.aerodynamics].enabled = false、linear_damping = 0，
+# 实测只有重力，因此默认用真空解析解。若打开仿真空气阻力，这里同步打开：
+#   drag_k = 0.5 * rho * Cd * A / m
+#          = 0.5 * 1.225 * 0.22516 * pi * (0.017/2)^2 / 0.0032 ≈ 0.00978 1/m
+ballistics:
+  gravity: 9.81
+  drag_enabled: false
+  drag_k: 0.0
+
 # 相机光学坐标系到云台坐标系：p_gimbal = R * p_camera + t。
 # vehicle.glb 中相机/枪口固定仰角为 25°。
 R_camera2gimbal: [0.0, 0.4226182617, 0.9063077870,

@@ -7,6 +7,7 @@
 #include <rclcpp/qos.hpp>
 #include <rclcpp/time.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <thread>
@@ -109,6 +110,53 @@ void IoContext::on_feedback(RecvMsg::ConstSharedPtr msg) {
   gimbal_roll_deg_ = static_cast<double>(msg->roll);
   bullet_speed_mps_ = static_cast<double>(msg->bullet_speed.data);
   work_mode_ = msg->work_mode.data;
+
+  // 保存一小段姿态历史，供按图像时刻插值（见 gimbalAt）。
+  gimbal_history_.push_back(
+      GimbalSample{feedback_time_, gimbal_yaw_deg_, gimbal_pitch_deg_, gimbal_roll_deg_});
+  while (!gimbal_history_.empty() &&
+         std::chrono::duration<double>(feedback_time_ - gimbal_history_.front().time).count() >
+             1.0) {
+    gimbal_history_.pop_front();
+  }
+}
+
+// 取 t 时刻的云台姿态：在反馈历史里找相邻两帧线性插值（yaw 走最短弧）。
+// 图像与反馈来自两条独立的 ROS 话题，直接拿"最新"反馈去转相机系观测，会因为
+// 两者时间差和云台跟踪时的角速度而在世界系里引入横向偏差。按图像时间戳取值
+// 才能让 PnP 结果与姿态严格对齐。
+bool IoContext::gimbalAt(TimePoint t, double& yaw_deg, double& pitch_deg,
+                         double& roll_deg) const {
+  if (gimbal_history_.empty()) return false;
+  auto upper = gimbal_history_.begin();
+  while (upper != gimbal_history_.end() && upper->time < t) ++upper;
+  if (upper == gimbal_history_.begin()) {
+    yaw_deg = upper->yaw_deg;
+    pitch_deg = upper->pitch_deg;
+    roll_deg = upper->roll_deg;
+    return true;
+  }
+  if (upper == gimbal_history_.end()) {
+    const GimbalSample& latest = gimbal_history_.back();
+    yaw_deg = latest.yaw_deg;
+    pitch_deg = latest.pitch_deg;
+    roll_deg = latest.roll_deg;
+    return true;
+  }
+  const GimbalSample& before = *(upper - 1);
+  const GimbalSample& after = *upper;
+  const double span = std::chrono::duration<double>(after.time - before.time).count();
+  const double u =
+      span > 1e-9
+          ? std::clamp(std::chrono::duration<double>(t - before.time).count() / span, 0.0, 1.0)
+          : 0.0;
+  double dyaw = std::fmod(after.yaw_deg - before.yaw_deg + 180.0, 360.0);
+  if (dyaw < 0.0) dyaw += 360.0;
+  dyaw -= 180.0;
+  yaw_deg = before.yaw_deg + u * dyaw;
+  pitch_deg = before.pitch_deg + u * (after.pitch_deg - before.pitch_deg);
+  roll_deg = before.roll_deg + u * (after.roll_deg - before.roll_deg);
+  return true;
 }
 
 // 收取 /tf：把 ROS 的 TransformStamped 列表转成与框架无关的 TfTransform 数组。
@@ -162,9 +210,15 @@ std::optional<SensorData> IoContext::read() {
 
   // 云台坐标系：x 前、y 左、z 上；yaw 绕 z，pitch 绕 y，roll 绕 x。
   // 符号说明见第 5 节。
-  const double yaw = gimbal_yaw_deg_ * kDegToRad;
-  const double pitch = gimbal_pitch_deg_ * kDegToRad;
-  const double roll = gimbal_roll_deg_ * kDegToRad;
+  // 姿态取"图像曝光时刻"的值（反馈历史插值），而不是当前最新值：
+  // 云台跟踪运动目标时两条话题的时间差会把世界系观测整体转偏。
+  double yaw_deg = gimbal_yaw_deg_;
+  double pitch_deg = gimbal_pitch_deg_;
+  double roll_deg = gimbal_roll_deg_;
+  gimbalAt(latest_image_time_, yaw_deg, pitch_deg, roll_deg);
+  const double yaw = yaw_deg * kDegToRad;
+  const double pitch = pitch_deg * kDegToRad;
+  const double roll = roll_deg * kDegToRad;
   data.imu_q =
       Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()) *
       Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitY()) *
@@ -197,6 +251,17 @@ void IoContext::publish_stop() {
   msg.yaw = 0.0f;
   msg.target_distance = 0.0f;
   send_pub_->publish(msg);
+}
+
+GimbalState IoContext::gimbal_state() const {
+  GimbalState out;
+  std::lock_guard<std::mutex> lock(mutex_);
+  out.valid = feedback_valid_;
+  out.timestamp = feedback_time_;
+  out.yaw = gimbal_yaw_deg_ * kDegToRad;
+  // 反馈 pitch 是云台本体的协议俯仰角（水平时 25°）；换算成枪管仰角。
+  out.pitch = (mount_pitch_deg_ - gimbal_pitch_deg_) * kDegToRad;
+  return out;
 }
 
 void IoContext::write(const Command& command) {

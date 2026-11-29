@@ -18,14 +18,26 @@ namespace training {
 //
 //   LOST       当前没有锁定目标，每帧在候选板里重新挑选
 //   DETECTING  刚刚发现候选目标，需要连续若干帧都选中"同一块"板子才允许锁定
-//   TRACKING   已锁定，每帧做 EKF 更新
-//   TEMP_LOST  锁定后暂时看不到目标：只用 EKF 外推；在宽限时间内重新看到同一块
+//   TRACKING   已锁定，每帧做滤波更新
+//   TEMP_LOST  锁定后暂时看不到目标：只用滤波器外推；在宽限时间内重新看到同一块
 //              板子就回到 TRACKING，否则退回 LOST
-//
-// 这样做的目的（见讲义"*状态机"）：避免相邻两帧在几块板子之间来回横跳，
-// 把"当前在看的这块板"显式记录下来。
 // ---------------------------------------------------------------------------
 enum class TrackPhase { kLost, kDetecting, kTracking, kTempLost };
+
+// ---------------------------------------------------------------------------
+// 跟踪模型（本讲的第二个维度）
+//
+//   kTranslation  平移靶 / 静止靶：目标只平移、不绕自身旋转。
+//                 用"被观测装甲板中心"的常速度模型（PlateEkf）直接跟板心。
+//   kSpin         旋转靶：目标绕车体中心原地（或边跑边）旋转。
+//                 不单独跟踪每一块板，而是估计整车形态
+//                     [车体中心位置, 车体平移速度, 旋转半径 r, 车体偏航角 theta, 角速度 omega]
+//                 四块板固定在 theta + k*90° 的方向上，观测哪块就用哪个 k 关联。
+//
+// 角度约定与第三/四讲一致：板外法线（朝向相机一侧）在世界系中的方位角就是该板的
+// "板方位角"；旋转靶的四块板方位角为 theta + k*pi/2（k=0..3），theta 是车体参考角。
+// ---------------------------------------------------------------------------
+enum class TrackModel { kTranslation, kSpin };
 
 // 一块装甲板的完整观测：筛选通过、PnP 成功、并换算到世界系后的结果。
 struct ArmorObservation {
@@ -38,173 +50,294 @@ struct ArmorObservation {
   int threat_rank = 2;                         // 威胁优先级，数字越小越优先
   double half_w = 0.0;                         // 本次解算采用的装甲板半宽，m
   double half_h = 0.0;                         // 本次解算采用的装甲板半高，m
-  // 这块板法线在世界系中的方位角（= 观测对应的 EKF 偏航状态），rad
+  // 这块板法线在世界系中的方位角（= 这块板的"板方位角"），rad
   double plate_yaw = 0.0;
+  // 板外法线与"板心 -> 相机"视线的夹角余弦（1=正对，0=侧对）。
+  // 斜视角下 PnP 的距离/位置误差会被放大，量测噪声应随它调整。
+  double facing = 1.0;
 };
 
 // ---------------------------------------------------------------------------
-// 旋转模型扩展卡尔曼滤波器（车体中心 + 偏航角/角速度）
+// 平移靶滤波器：装甲板中心的常速度模型
 //
-// 为什么不再直接用板中心做匀速滤波：
-//   一块装甲板绕车体中心做圆周运动。若只对被观测的这块板做匀速模型，目标原地旋转时
-//   板中心在横向上快速摆动，匀速外推会把 250 ms 后的位置推出去（表现为橙框甩到车体外侧）。
-//
-// 状态 x = [cx, cy, cz, vx, vy, vz, psi, omega]^T
-//   (cx,cy,cz) 车体中心在世界系（IMU 稳定系，x 前、y 左、z 上，原点在云台原点）的位置，m
-//   (vx,vy,vz) 车体平移速度，m/s
-//   psi        车体偏航角（绕 z 轴），rad
-//   omega      偏航角速度，rad/s
-//
-// 过程模型：平移匀速 + 偏航匀角速度
-//   c_{k+1} = c_k + v_k * dt
-//   v_{k+1} = v_k
-//   psi_{k+1} = psi_k + omega_k * dt
-//   omega_{k+1} = omega_k
-// 过程噪声：平移侧为白噪声加速度；偏航侧为白噪声角加速度（含少量随机游走）。
-//
-// 观测模型（EKF 的关键，强非线性）：
-//   观测 z 是"某块装甲板中心"在相机系下的位置。车体中心与板中心的关系为
-//       p_armor_world = c + Rz(psi) * lever
-//   其中 lever 是该装甲板在"车体偏航角为 0"时相对车体中心的偏移（车体系下，m）。
-//   于是
-//       h(x) = A * (c + Rz(psi) * lever) + b
-//       A = R_c2g^T * R_gimbal_^T          （世界 -> 相机 的旋转）
-//       b = -R_c2g^T * t_c2g                （相机外参平移部分）
-//   对 psi 求导：
-//       d(Rz(psi) lever)/d psi = Rz(psi) * [-lever.y, lever.x, 0]^T
-//   因此雅可比 H（3x8）里，psi 那一列是 A * 上述导数，其余列全为 0。
-//   这正是"扩展"卡尔曼滤波的含义：H 随状态（psi）逐帧变化。
+//   x = [px, py, pz, vx, vy, vz]^T（世界系，m 与 m/s）
+//   量测 z = 板中心世界坐标（PnP 结果，先在 PnpSmoother 里做时间平滑）
+// 只跟踪"当前看到的这块板"。旋转靶不交给它：板心会绕车体中心快速摆动，
+// 常速度外推会把预测框甩到车体外侧，所以旋转情况切换到 SpinEkf。
 // ---------------------------------------------------------------------------
-struct TargetEkf {
-  using Vec8 = Eigen::Matrix<double, 8, 1>;
-  using Mat8 = Eigen::Matrix<double, 8, 8>;
+struct PlateEkf {
+  using Vec6 = Eigen::Matrix<double, 6, 1>;
+  using Mat6 = Eigen::Matrix<double, 6, 6>;
 
-  // 初始不确定度
-  static constexpr double kInitialPositionVariance = 0.05 * 0.05;  // m^2
-  static constexpr double kInitialVelocityVariance = 1.0;          // (m/s)^2
-  static constexpr double kInitialYawVariance = kPi * kPi;         // rad^2，未观测前完全未知
-  static constexpr double kInitialOmegaVariance = 9.0;             // (rad/s)^2，±3 rad/s
-
-  Vec8 x = Vec8::Zero();
-  Mat8 P = Mat8::Identity();
+  Vec6 x = Vec6::Zero();
+  Mat6 P = Mat6::Identity();
   bool initialized = false;
 
-  // 用第一帧观测初始化：已知该板相对车体中心的 offset（含其朝向），
-  // 反推出车体中心的位置与一个"与观测一致"的偏航角假设。
-  void reset(const Eigen::Vector3d& armor_position_world, const Eigen::Vector3d& offset_world) {
-    x.setZero();
-    x.head<3>() = armor_position_world - offset_world;  // 车体中心
+  void reset(const Eigen::Vector3d& position, const Eigen::Vector3d& velocity,
+             double position_var = 0.05 * 0.05, double velocity_var = 1.0) {
+    x.head<3>() = position;
+    x.tail<3>() = velocity;
     P.setZero();
-    P.topLeftCorner<3, 3>() = Eigen::Matrix3d::Identity() * kInitialPositionVariance;
-    P.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * kInitialVelocityVariance;
-    P(6, 6) = kInitialYawVariance;
-    P(7, 7) = kInitialOmegaVariance;
+    P.topLeftCorner<3, 3>() = Eigen::Matrix3d::Identity() * position_var;
+    P.bottomRightCorner<3, 3>() = Eigen::Matrix3d::Identity() * velocity_var;
     initialized = true;
   }
 
-  // 由偏航角构造绕 z 的旋转矩阵
-  static Eigen::Matrix3d rz(double psi) {
-    Eigen::Matrix3d m = Eigen::Matrix3d::Identity();
-    const double c = std::cos(psi);
-    const double s = std::sin(psi);
-    m(0, 0) = c; m(0, 1) = -s;
-    m(1, 0) = s; m(1, 1) = c;
-    return m;
-  }
+  Eigen::Vector3d position() const { return x.head<3>(); }
+  Eigen::Vector3d velocity() const { return x.tail<3>(); }
 
-  // 由车体中心 + 偏航角 + 偏移量算出板中心（世界系）
-  static Eigen::Vector3d armorPosition(const Eigen::Vector3d& center, double psi,
-                                       const Eigen::Vector3d& lever) {
-    return center + rz(psi) * lever;
-  }
-
-  // 时间更新。dt 单位 s；accel_var 单位 (m/s^2)^2；yaw_accel_var 单位 (rad/s^2)^2。
-  void predict(double dt, double accel_var, double yaw_accel_var) {
+  // 常速度 + 白噪声加速度
+  void predict(double dt, double accel_var) {
     if (!initialized || dt <= 0.0) return;
+    Mat6 F = Mat6::Identity();
+    F.topRightCorner<3, 3>() = Eigen::Matrix3d::Identity() * dt;
 
-    Mat8 F = Mat8::Identity();
-    F.block<3, 3>(0, 3) = Eigen::Matrix3d::Identity() * dt;  // c += v*dt
-    F(6, 7) = dt;                                            // psi += omega*dt
-
-    Mat8 Q = Mat8::Zero();
-    const double q = accel_var;
-    Q.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * (0.25 * dt * dt * dt * dt * q);
-    Q.block<3, 3>(0, 3) = Eigen::Matrix3d::Identity() * (0.5 * dt * dt * dt * q);
-    Q.block<3, 3>(3, 0) = Q.block<3, 3>(0, 3);
-    Q.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * (dt * dt * q);
-    // 偏航通道：白噪声角加速度 + 角速度随机游走
-    const double qy = yaw_accel_var;
-    Q(6, 6) = 0.25 * dt * dt * dt * dt * qy + kOmegaRandomWalk * dt * dt * dt;
-    Q(6, 7) = 0.5 * dt * dt * dt * qy;
-    Q(7, 6) = Q(6, 7);
-    Q(7, 7) = dt * dt * qy + kOmegaRandomWalk * dt;
+    Mat6 Q = Mat6::Zero();
+    Q.topLeftCorner<3, 3>() =
+        Eigen::Matrix3d::Identity() * (0.25 * dt * dt * dt * dt * accel_var);
+    Q.topRightCorner<3, 3>() =
+        Eigen::Matrix3d::Identity() * (0.5 * dt * dt * dt * accel_var);
+    Q.bottomLeftCorner<3, 3>() = Q.topRightCorner<3, 3>();
+    Q.bottomRightCorner<3, 3>() = Eigen::Matrix3d::Identity() * (dt * dt * accel_var);
 
     x = F * x;
     P = F * P * F.transpose() + Q;
   }
 
-  // 量测更新。z_camera 为 PnP 得到的板中心（相机系），
-  // A/b 为世界->相机的仿射观测函数参数，lever 为观测板相对车体中心的偏移（车体系）。
-  // 返回 false 表示被马氏距离门限拒绝。
-  bool update(const Eigen::Vector3d& z_camera, const Eigen::Matrix3d& A,
-              const Eigen::Vector3d& b, const Eigen::Vector3d& lever, double sigma_position,
-              double gate_chi2, double lever_sigma, const Eigen::Vector3d& lever_point) {
+  // 世界系位置量测。sigma 为量测标准差（m），gate_chi2 为 3 自由度马氏门限。
+  // 返回 false 表示被门限拒绝（误检或换了目标）。
+  bool update(const Eigen::Vector3d& z_world, double sigma, double gate_chi2) {
     if (!initialized) return false;
+    Eigen::Matrix<double, 3, 6> H = Eigen::Matrix<double, 3, 6>::Zero();
+    H.leftCols<3>().setIdentity();
 
-    const Eigen::Vector3d c = x.head<3>();
-    const double psi = x(6);
-    const Eigen::Matrix3d R = rz(psi);
-    const Eigen::Vector3d h = A * (c + R * lever) + b;
-
-    Eigen::Matrix<double, 3, 8> H = Eigen::Matrix<double, 3, 8>::Zero();
-    H.leftCols<3>() = A;  // d h / d c
-    // d h / d psi = A * Rz(psi) * [-lever.y, lever.x, 0]
-    const Eigen::Vector3d dRzLever(-lever.y(), lever.x(), 0.0);
-    H.col(6) = A * R * dRzLever;
-
-    const Eigen::Vector3d y = z_camera - h;
-    Eigen::Matrix3d Rm = Eigen::Matrix3d::Identity() * (sigma_position * sigma_position);
-
-    // 装甲板偏移量的量测协方差：把"是哪块板"的不确定性（lever_sigma，m）折算到观测空间，
-    // 近似为沿视线切向的额外方差（板号不同主要改变横向位置）。
-    if (lever_sigma > 0.0 && lever_point.squaredNorm() > 1e-9) {
-      const Eigen::Vector3d los = lever_point.normalized();
-      const Eigen::Matrix3d tangent = Eigen::Matrix3d::Identity() - los * los.transpose();
-      Rm += tangent * (lever_sigma * lever_sigma);
-    }
-
-    const Eigen::Matrix3d S = H * P * H.transpose() + Rm;
+    const Eigen::Vector3d y = z_world - x.head<3>();
+    const Eigen::Matrix3d S = P.topLeftCorner<3, 3>() +
+                              Eigen::Matrix3d::Identity() * (sigma * sigma);
     const double d2 = y.transpose() * S.inverse() * y;
     if (!(d2 >= 0.0) || d2 > gate_chi2) return false;
 
-    const Eigen::Matrix<double, 8, 3> K = P * H.transpose() * S.inverse();
+    const Eigen::Matrix<double, 6, 3> K = P * H.transpose() * S.inverse();
     x += K * y;
-    x(6) = std::atan2(std::sin(x(6)), std::cos(x(6)));  // 归一化到 [-pi, pi]
-
-    const Mat8 I_KH = Mat8::Identity() - K * H;
+    const Mat6 I_KH = Mat6::Identity() - K * H;
+    const Eigen::Matrix3d Rm = Eigen::Matrix3d::Identity() * (sigma * sigma);
     P = I_KH * P * I_KH.transpose() + K * Rm * K.transpose();
     return true;
+  }
+};
+
+// ---------------------------------------------------------------------------
+// 旋转靶滤波器：整车形态的 EKF
+//
+//   x = [cx, cy, cz, vx, vy, vz, r, theta, omega]^T        （共 9 维）
+//     c     车体中心（旋转中心）在世界系的位置，m
+//     v     车体平移速度，m/s
+//     r     装甲板中心到旋转中心的水平半径，m（可估计，不写死）
+//     theta 车体参考偏航角，rad
+//     omega 车体角速度，rad/s
+//
+// 四块装甲板固定在车体四周，板 k 的板心与板方位角为
+//     angle_k = theta + k*pi/2
+//     p_k     = c + r * [cos(angle_k), sin(angle_k), 0]
+//
+// 过程模型：平移匀速 + 半径随机游走 + 偏航匀角速度
+//   c += v*dt, v 不变, r 不变（小过程噪声）, theta += omega*dt, omega 不变
+//
+// 量测模型（强非线性，EKF 的"扩展"就在这里）：
+//   z_pos   = c + r*[cos(angle_k), sin(angle_k), 0]        （世界系，PnP 板心）
+//   z_yaw   = angle_k                                      （板外法线方位角）
+// 雅可比：
+//   dh/dc = I,  dh/dr = [cos, sin, 0],  dh/dtheta = r*[-sin, cos, 0]
+//   dh_yaw/dtheta = 1
+//
+// 关联：每一帧对每个候选板在 k=0..3 里选预测位置最近的一格，于是换板时不需要
+// 任何特殊处理——换板只是 k 变了，r/theta/omega/中心全部连续。
+// ---------------------------------------------------------------------------
+struct SpinEkf {
+  using Vec9 = Eigen::Matrix<double, 9, 1>;
+  using Mat9 = Eigen::Matrix<double, 9, 9>;
+
+  static constexpr double kMinRadiusM = 0.08;
+  static constexpr double kMaxRadiusM = 0.45;
+  static constexpr double kMaxOmegaRadps = 10.0;
+
+  Vec9 x = Vec9::Zero();
+  Mat9 P = Mat9::Identity();
+  bool initialized = false;
+
+  static double wrapPi(double a) {
+    a = std::fmod(a + kPi, 2.0 * kPi);
+    if (a < 0.0) a += 2.0 * kPi;
+    return a - kPi;
+  }
+
+  static Eigen::Vector3d unit(double angle) {
+    return Eigen::Vector3d(std::cos(angle), std::sin(angle), 0.0);
+  }
+
+  static double plateAngle(double theta, int slot) {
+    return theta + static_cast<double>(slot) * (kPi / 2.0);
+  }
+
+  static Eigen::Vector3d platePosition(const Eigen::Vector3d& center, double radius,
+                                       double angle) {
+    return center + radius * unit(angle);
+  }
+
+  Eigen::Vector3d center() const { return x.head<3>(); }
+  Eigen::Vector3d velocity() const { return x.segment<3>(3); }
+  double radius() const { return x(6); }
+  double theta() const { return x(7); }
+  double omega() const { return x(8); }
+
+  double plateAngle(int slot) const { return plateAngle(theta(), slot); }
+  Eigen::Vector3d platePosition(int slot) const {
+    return platePosition(center(), radius(), plateAngle(slot));
+  }
+  // 板 k 的速度 = 车体平移 + 切向速度（omega × r*u）。
+  // 第五讲按 target.velocity 做线性提前量时，切向部分必须带上，
+  // 否则旋转靶会系统性地少提前一个圆周位移。
+  Eigen::Vector3d plateVelocity(int slot) const {
+    const double a = plateAngle(slot);
+    const Eigen::Vector3d tangential =
+        omega() * radius() * Eigen::Vector3d(-std::sin(a), std::cos(a), 0.0);
+    return velocity() + tangential;
+  }
+
+  void reset(const Eigen::Vector3d& center, const Eigen::Vector3d& velocity, double radius,
+             double theta, double omega) {
+    x.setZero();
+    x.head<3>() = center;
+    x.segment<3>(3) = velocity;
+    x(6) = radius;
+    x(7) = wrapPi(theta);
+    x(8) = omega;
+    P.setZero();
+    P.topLeftCorner<3, 3>() = Eigen::Matrix3d::Identity() * (0.05 * 0.05);
+    P.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * 1.0;
+    P(6, 6) = 0.02 * 0.02;  // 半径先验 ±2 cm
+    P(7, 7) = 0.05 * 0.05;  // 偏航角由本帧观测给出
+    P(8, 8) = 4.0;          // 角速度先验 ±2 rad/s
+    initialized = true;
+  }
+
+  // dt 秒；accel_var (m/s^2)^2；radius_var m^2/s；yaw_accel_var (rad/s^2)^2
+  void predict(double dt, double accel_var, double radius_var, double yaw_accel_var) {
+    if (!initialized || dt <= 0.0) return;
+    Mat9 F = Mat9::Identity();
+    F.block<3, 3>(0, 3) = Eigen::Matrix3d::Identity() * dt;
+    F(7, 8) = dt;
+
+    Mat9 Q = Mat9::Zero();
+    Q.block<3, 3>(0, 0) =
+        Eigen::Matrix3d::Identity() * (0.25 * dt * dt * dt * dt * accel_var);
+    Q.block<3, 3>(0, 3) = Eigen::Matrix3d::Identity() * (0.5 * dt * dt * dt * accel_var);
+    Q.block<3, 3>(3, 0) = Q.block<3, 3>(0, 3);
+    Q.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * (dt * dt * accel_var);
+    Q(6, 6) = radius_var * dt;  // 半径随机游走
+    // 偏航通道：白噪声角加速度 + 角速度随机游走
+    const double qy = yaw_accel_var;
+    Q(7, 7) = 0.25 * dt * dt * dt * dt * qy + kOmegaRandomWalk * dt * dt * dt;
+    Q(7, 8) = 0.5 * dt * dt * dt * qy;
+    Q(8, 7) = Q(7, 8);
+    Q(8, 8) = dt * dt * qy + kOmegaRandomWalk * dt;
+
+    x = F * x;
+    P = F * P * F.transpose() + Q;
+    clampState();
+  }
+
+  // 位置 + 板方位角量测。slot 决定这块板在 theta 网格上的位置。
+  // use_yaw=false 时只用量测位置（板接近侧对相机时方位角不可靠）。
+  // 返回 false 表示被马氏门限拒绝。
+  bool update(const Eigen::Vector3d& z_position, double z_yaw, int slot, bool use_yaw,
+              double position_sigma, double yaw_sigma, double gate_chi2) {
+    if (!initialized) return false;
+    const double angle = plateAngle(slot);
+    const Eigen::Vector3d u = unit(angle);
+    const Eigen::Vector3d h_pos = center() + radius() * u;
+
+    Eigen::Matrix<double, 4, 9> H = Eigen::Matrix<double, 4, 9>::Zero();
+    H.block<3, 3>(0, 0).setIdentity();          // dh/dc
+    H.block<3, 1>(0, 6) = u;                    // dh/dr
+    H.block<3, 1>(0, 7) =
+        radius() * Eigen::Vector3d(-std::sin(angle), std::cos(angle), 0.0);  // dh/dtheta
+
+    Eigen::Vector4d y = Eigen::Vector4d::Zero();
+    y.head<3>() = z_position - h_pos;
+    Eigen::Matrix4d Rm = Eigen::Matrix4d::Zero();
+    Rm.topLeftCorner<3, 3>() = Eigen::Matrix3d::Identity() * (position_sigma * position_sigma);
+    Rm(3, 3) = yaw_sigma * yaw_sigma;
+    if (use_yaw) {
+      H(3, 7) = 1.0;
+      y(3) = wrapPi(z_yaw - angle);
+    }
+    // use_yaw=false：H 的 yaw 行保持全零，该行对更新没有任何贡献。
+
+    const Eigen::Matrix4d S = H * P * H.transpose() + Rm;
+    const double d2 = y.transpose() * S.inverse() * y;
+    if (!(d2 >= 0.0) || d2 > gate_chi2) return false;
+
+    const Eigen::Matrix<double, 9, 4> K = P * H.transpose() * S.inverse();
+    x += K * y;
+    x(7) = wrapPi(x(7));
+    const Mat9 I_KH = Mat9::Identity() - K * H;
+    P = I_KH * P * I_KH.transpose() + K * Rm * K.transpose();
+    clampState();
+    return true;
+  }
+
+  void clampState() {
+    if (!x.allFinite()) {
+      initialized = false;
+      return;
+    }
+    if (!(x(6) >= kMinRadiusM)) x(6) = kMinRadiusM;
+    if (!(x(6) <= kMaxRadiusM)) x(6) = kMaxRadiusM;
+    if (!(std::abs(x(8)) <= kMaxOmegaRadps)) {
+      x(8) = std::max(-kMaxOmegaRadps, std::min(kMaxOmegaRadps, x(8)));
+    }
+    x(7) = wrapPi(x(7));
   }
 
   // 角速度随机游走强度（(rad/s)^2 每单位 s 的进程噪声系数）
   static constexpr double kOmegaRandomWalk = 4.0;
 };
 
-// 一条"n 毫秒后"的预测记录，用于真正到点后与真值/实测比对。
-// 注意：预测是在观测时刻 t0 算出的，代表 t0 + n 时刻的位置。到点后用"那时"的
-// 真值来比较才有意义，所以到点时记录会被挂到 pending_prediction_errors 里，
-// 等下一帧（即 t0 + n 的图像帧）拿到该时刻真值后再结算。
+// ---------------------------------------------------------------------------
+// PnP 结果的时间平滑（轻量预滤波）
 //
-// 记录的是"车体中心 + 偏航角"：预测框的 3D 位置由这两者加上观测板的 offset 反推得到，
-// 而不是直接外推板中心（否则目标原地旋转时框会甩到车体外侧）。
+// 神经网络角点逐帧有几毫米~几厘米的抖动，直接喂给 EKF 会让估计框持续"呼吸"。
+// 这里在进入 EKF 之前做一次自适应指数平滑：
+//   - 量测越远、重投影误差越大 -> alpha 越小（平滑越强），因为此时 PnP 更抖；
+//   - 对板方位角做圆周（wrap 到 [-pi,pi]）上的指数平滑；
+//   - 若新量测与平滑值相距过大（换板/换目标），直接重置为量测值，避免把两块板混在一起。
+// EKF 仍然是主滤波器，这里只负责抑制高频量测噪声。
+// ---------------------------------------------------------------------------
+struct PnpSmoother {
+  bool has = false;
+  Eigen::Vector3d position = Eigen::Vector3d::Zero();
+  double yaw = 0.0;
+  // 上一次平滑更新对应的图像时刻。平滑器先用 EKF 速度把上一帧状态预测到本帧
+  // 再对残差做指数平滑，因此不会像纯因果 EMA 那样引入约一个时间常数的滞后。
+  TimePoint last_time{};
+
+  void reset() { has = false; }
+  void resetTo(const Eigen::Vector3d& p, double y, TimePoint t = TimePoint{}) {
+    position = p;
+    yaw = y;
+    last_time = t;
+    has = true;
+  }
+};
+
+// 一条"n 毫秒后"的预测记录，用于真正到点后与真值/实测比对。
 struct PredictionRecord {
-  TimePoint due{};                                 // 目标时刻 = 观测时刻 + n
-  Eigen::Vector3d center_world = Eigen::Vector3d::Zero();  // 预测的车体中心（IMU 稳定系）
-  double yaw = 0.0;                                        // 预测的车体偏航角，rad
-  Eigen::Vector3d position_world = Eigen::Vector3d::Zero();  // 反推出来的板中心（世界系，仅显示）
-  Eigen::Vector3d position_camera = Eigen::Vector3d::Zero(); // 反推出来的板中心（相机系）
-  // 由"车体偏航角 + 观测板 offset"算出的装甲板朝向（相机系旋转向量）与尺寸
-  cv::Vec3d rvec{};
+  TimePoint due{};                                          // 目标时刻 = 观测时刻 + n
+  Eigen::Vector3d position_world = Eigen::Vector3d::Zero();  // 预测的板中心（世界系）
+  Eigen::Vector3d position_camera = Eigen::Vector3d::Zero(); // 预测的板中心（相机系）
+  double yaw = 0.0;                                         // 预测的板方位角，rad
+  cv::Vec3d rvec{};                                         // 预测的板姿态（相机系旋转向量）
   double half_w = 0.0;
   double half_h = 0.0;
 };
@@ -220,75 +353,118 @@ struct TrackingState {
   TrackPhase phase = TrackPhase::kLost;
   int detect_streak = 0;               // DETECTING 阶段滑窗内的命中帧数
   // LOST 状态的看门狗计数：连续多少帧没有成功用上任何观测。
-  // 达到上限后强制 resetLock，保证不会因为残留的病态状态卡死在 LOST。
   int lost_watchdog_frames = 0;
   // 目标硬锁（ID Lock）的超时计数：锁定后连续多少帧没有用上该 ID 的观测。
-  // 达到上限就强制解除锁定（清空 locked_class_id），允许重新挑选目标。
   int locked_lost_frames = 0;
-  std::deque<bool> hit_window;         // DETECTING 阶段的命中历史（true=本帧命中同一块板）
-  TimePoint last_frame_time{};         // 上一帧图像时刻（求 dt 用）
-  TimePoint last_seen_time{};          // 最近一次有效观测时刻
-  TimePoint temp_lost_since{};         // 进入 TEMP_LOST 的时刻
+  std::deque<bool> hit_window;         // DETECTING 阶段的命中历史
+  TimePoint last_frame_time{};
+  TimePoint last_seen_time{};
+  TimePoint temp_lost_since{};
   int locked_class_id = -1;            // 锁定目标的装甲板编号（-1 表示未知）
   bool has_frame_time = false;
-  // 控制台误差摘要的节流计时（每秒最多一条）
   TimePoint last_log_time{};
   bool has_log_time = false;
 
-  // ---- 滤波器 ----
-  TargetEkf ekf;
+  // ---- 平移模式下的换板确认 ----
+  // 单帧的位置大跳变可能是 PnP 离群/背景误检，也可能是真的换板。
+  // 只有下一帧观测到"同一新位置"才确认换板并进入旋转模式；
+  // 否则把这一帧当作离群值丢弃，避免平移靶被误判成旋转靶。
+  bool has_pending_switch = false;
+  Eigen::Vector3d pending_switch_position = Eigen::Vector3d::Zero();
+  TimePoint pending_switch_time{};
+  // 已确认的换板记录。第一次换板只把板心模型重锚到新板；
+  // 只有在短时间内（2 s）又发生一次"位置不同"的换板，才判定为旋转靶。
+  bool has_last_confirmed_switch = false;
+  Eigen::Vector3d last_confirmed_switch_position = Eigen::Vector3d::Zero();
+  TimePoint last_confirmed_switch_time{};
 
-  // ---- 上一帧有效观测（关联、画框、投影用） ----
+  // ---- 跟踪模型 ----
+  TrackModel model = TrackModel::kTranslation;
+  PlateEkf plate;                      // 平移靶：板心常速度
+  SpinEkf spin;                        // 旋转靶：整车形态
+  // 当前锁定假设的板尺寸（false=小板 135mm，true=大板 225mm）。
+  // 由稳定编号投票决定；训练场的靶车全部是小板。
+  bool armor_large = false;
+  // 上一次检测到"换板"的时刻：旋转靶每次换板 = 车体转 90°，
+  // 两次换板的间隔可以用来估计角速度大小。
+  TimePoint last_switch_time{};
+  bool has_last_switch_time = false;
+  // 旋转模式下的角速度外部估计：跟踪一块"主装甲板"（spin_primary_slot）。
+  // EKF 的 omega 单靠板位置量测不可观（可见板总在视线附近）；主板的可见性
+  // 每转过 90° 切换一次，用两次切换的间隔估计 |omega| = (pi/2)/Δt，
+  // 方向由槽位变化方向（+1 / -1）给出。这样不会把同一帧里另一块板的
+  // 量测跳变误当成换板。
+  int spin_primary_slot = 0;
+  int spin_primary_lost_frames = 0;
+  TimePoint spin_primary_last_seen{};
+  TimePoint spin_primary_switch_time{};
+  bool has_spin_primary_switch = false;
+  Eigen::Vector3d spin_primary_position = Eigen::Vector3d::Zero();
+  // 主板板方位角（yaw）的漂移率 EMA：用于判定真实的旋转方向（符号）并精估 |omega|。
+  // 主板在同一段可见期内不会换板，它的 yaw 漂移就是车体角速度。
+  bool has_spin_last_primary_yaw = false;
+  double spin_last_primary_yaw = 0.0;
+  TimePoint spin_last_primary_yaw_time{};
+  double spin_yaw_rate_ema = 0.0;
+  int spin_yaw_samples = 0;
+  // 平移模式下平滑后的板方位角与角速度（由相邻帧方位角变化 EMA 得到）
+  double plate_yaw = 0.0;
+  double omega_obs = 0.0;
+  // 旋转模式退出计数
+  int spin_still_frames = 0;           // 连续满足"角速度足够小"的帧数
+  int spin_frames = 0;                 // 进入旋转模式后的帧数
+
+  // ---- PnP 时间平滑 ----
+  // 平移模式只用 [0]；旋转模式按板槽位 k 各用一个，避免不同板的量测互相污染。
+  std::array<PnpSmoother, 4> observation_filters;
+
+  // ---- 选板策略（旋转靶） ----
+  int aim_slot = 0;                    // 命中时刻最正对己方的板槽位 k
+  bool aim_center = false;             // 旋转太快/没有可正面命中的板 -> 瞄准车体中心等待
+  double aim_facing = 0.0;             // 选中板在命中时刻与视线的夹角余弦（1=正对）
+  int last_observed_slot = -1;         // 上一帧实际观测到的板槽位（-1=平移模式）
+
+  // ---- 类型一致性（编号投票） ----
+  // 同一辆车的四块板编号相同。对最近若干帧成功使用的 class_id 做多数投票，
+  // 避免某几帧的分类抖动改变板尺寸（大小板尺寸差 1.67 倍，会直接毁掉 PnP 距离）。
+  std::deque<int> class_history;
+
+  // ---- 上一帧有效观测（画框 / 形状对齐用） ----
   bool has_last_observation = false;
   Armor last_armor;
   cv::Vec3d last_rvec{};
-  double last_half_w = 0.0;   // 上次解算采用的板半宽，画框时保持一致
-  double last_half_h = 0.0;   // 上次解算采用的板半高
+  double last_half_w = 0.0;
+  double last_half_h = 0.0;
   Eigen::Vector3d last_tvec_camera = Eigen::Vector3d::Zero();
-  // 观测板相对车体中心的偏移（车体系，z=0）。由 PnP 位姿 + 已知板编号/朝向推断，
-  // 用于把板观测换算成车体中心观测，并在预测时反推板位置。
-  Eigen::Vector3d last_lever_body = Eigen::Vector3d::Zero();
-  // 上次观测那块的板法线方位角（世界系，rad）——只有它变化时板朝向才需要重新旋转
   double last_plate_yaw = 0.0;
 
-  // ---- 观测/预测模型状态隔离 ----
-  // 两种模式共用一个 8 状态 EKF [c,v,psi,omega]，区别在于 c 的含义：
-  //   false（常态，板中心模型）：c = 当前被观测装甲板的中心。
-  //        观测 h(x) = A*c + b，lever 置零；psi/omega 只由观测方位角维护，不参与位置更新。
-  //        白框直接咬住神经网络给出的装甲板中心，平移预测按 c + v*n 外推。
-  //   true（旋转/换板态，车体中心模型）：c = 车体中心。
-  //        观测 h(x) = A*(c + Rz(psi)*lever) + b；板位由车体中心 + 偏航角反推，
-  //        目标原地旋转时预测框沿圆周推进，不会甩到车体外侧。
-  // 只在检测到换板（偏航 90° 突变 + 位置跳变）时进入车体中心模型；
-  // 目标转停（角速度足够小且保持足够帧数）后切回板中心模型。
-  bool vehicle_center_model = false;
-  int vehicle_model_hold_frames = 0;  // 车体中心模型还需保持的帧数（每次换板重置）
-  // 板中心模式下用相邻帧板方位角变化估计的角速度（EMA），
-  // 作为进入车体中心模型时的 omega 初值。
-  double omega_obs = 0.0;
-
-  bool suppress_prediction_box = false;  // 本帧不画预测框（换板瞬间）
   bool prediction_valid = false;         // 本帧预测框是否可绘制
-  // 侧面视角画框基准（仅显示用）：板外法线与相机视线夹角 > 45° 时为 true，
-  // 此时黄框/橙框已整体对齐到本帧检测框中心，避免透视形变造成的明显错位。
+  // 侧面视角画框基准（仅显示用）
   bool has_side_view_align = false;
   double side_view_yaw_deg = 0.0;
 
+  // ---- 旋转靶可视化（仅显示用） ----
+  // 命中时刻四块板的位置投影到图像上，用于直接展示"预测各板位置并选板"。
+  bool has_vehicle_center_px = false;
+  cv::Point2f vehicle_center_px{};
+  int spin_plate_count = 0;
+  std::array<cv::Point2f, 4> spin_plate_px{};
+  std::array<double, 4> spin_plate_facing{};
+
   // ---- 250 ms 预测历史 ----
   std::deque<PredictionRecord> predictions;
-  // 已到点、等下一帧真值再结算的预测
   std::deque<PendingPredictionError> pending_prediction_errors;
 
   // ---- 本帧误差（供画面左下角显示） ----
-  bool has_pnp_error = false;          // PnP 解算位姿 vs /tf 真值（3D 欧氏距离）
+  bool has_pnp_error = false;
   double pnp_error_mm = 0.0;
-  double pnp_range_error_mm = 0.0;     // 仅测距误差：|PnP 距离| - |真值距离|
-  double pnp_reprojection_px = 0.0;    // PnP 重投影 RMS，像素
-  bool has_prediction_error = false;   // 250 ms 预测 vs 真值
+  double pnp_range_error_mm = 0.0;
+  double pnp_reprojection_px = 0.0;
+  bool has_prediction_error = false;
   double prediction_error_mm = 0.0;
-  double prediction_error_px = 0.0;      // 同一次误差的像素表示
-  double prediction_error_to_measure_mm = 0.0;  // 预测 vs 到点时的实测（自洽检查）
-  double prediction_error_avg_mm = 0.0;         // 最近若干次预测误差的平均
+  double prediction_error_px = 0.0;
+  double prediction_error_to_measure_mm = 0.0;
+  double prediction_error_avg_mm = 0.0;
   std::deque<double> prediction_error_history;
 
   // ---- 本帧待绘制的框（图像坐标，左上/右上/右下/左下） ----
@@ -299,8 +475,6 @@ struct TrackingState {
 
   // ---- 真值（仅显示误差，不参与滤波） ----
   GroundTruth ground_truth;
-  // 仿真真值"装甲节点"与检测关键点中心之间的固定偏置（相机系，m）。
-  // 每帧用"实测 - 真值"做滑动平均更新；仅用于把预测误差从固定偏置里剥离出来。
   bool has_truth_bias = false;
   Eigen::Vector3d truth_bias_camera = Eigen::Vector3d::Zero();
 };

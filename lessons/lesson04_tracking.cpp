@@ -29,9 +29,6 @@ namespace {
 // ---------------- 装甲板物理尺寸 ----------------
 // 讲义"装甲板图纸"：小装甲板 135 mm x 125 mm，大装甲板 225 mm x 125 mm。
 //
-// 这里使用讲义的标称尺寸（与讲义要求一致）。此前为了补偿仿真里灯条外缘
-// （±0.0689 m，即 0.1378 宽）而用了 0.1378，会让 PnP 解算与画框都系统性地略大。
-//
 // 使用上分两处，避免"画框比真板大一圈"：
 //   - PnP 解算尺寸（kPnp*）：取灯条外缘 0.1378，使 PnP 距离与真值一致（实测 2.68->2.73 m）；
 //   - 画框尺寸（kDraw*）：取讲义标称 0.135，框与画面里的装甲板轮廓对齐。
@@ -39,20 +36,15 @@ namespace {
 // object_points 以装甲板中心为原点，装甲板系定义：
 //   x 轴沿板面指向右（左上 -> 右上），y 轴沿板面指向下（右上 -> 右下），
 //   z 轴按右手系指向板外。
-// 相机光学系同样是 x 右、y 下、z 前，因此板正对相机时两者之间的旋转接近单位阵。
-// ---- PnP 解算用尺寸 ----
 constexpr double kPnpSmallArmorHalfWidth = 0.1378 / 2.0;
 constexpr double kPnpSmallArmorHalfHeight = 0.125 / 2.0;
 constexpr double kPnpLargeArmorHalfWidth = 0.225 / 2.0;
 constexpr double kPnpLargeArmorHalfHeight = 0.125 / 2.0;
-// ---- 画框用尺寸（讲义标称） ----
 constexpr double kDrawSmallArmorHalfWidth = 0.135 / 2.0;
 constexpr double kDrawSmallArmorHalfHeight = 0.125 / 2.0;
 constexpr double kDrawLargeArmorHalfWidth = 0.225 / 2.0;
 constexpr double kDrawLargeArmorHalfHeight = 0.125 / 2.0;
 
-// 由 class_id 先验 + 检测框宽高比决定"大/小板"（见 armorIsLarge 的说明），
-// 再分别给出 PnP 尺寸与画框尺寸。
 struct ArmorSize {
   double pnp_half_w = kPnpSmallArmorHalfWidth;
   double pnp_half_h = kPnpSmallArmorHalfHeight;
@@ -73,16 +65,18 @@ inline ArmorSize armorSizeOf(bool large) {
 
 // ---------------- 状态机 ----------------
 // 锁定判据：最近 kLockWindowFrames 帧里有 kLockHitFrames 帧命中同一块板即锁定。
-// 使用"滑窗命中计数"而不是"必须连续命中"，是因为仿真检测模型会隔帧丢检
-// （光照/阈值原因），强制连续命中会导致永远无法进入 TRACKING。
-// 讲义允许这种阈值自定义："detecting 和 temp_lost 的时间阈值也可以自己设置"。
+// 使用"滑窗命中计数"而不是"必须连续命中"，是因为仿真检测模型会隔帧丢检。
 constexpr int kLockHitFrames = 3;
 constexpr int kLockWindowFrames = 6;
 constexpr double kTempLostGraceSec = 0.5;  // TEMP_LOST 宽限时间
+// 旋转靶的板会周期性地转到侧面，检测本来就会断续；此时整车模型可以可靠外推，
+// 宽限期放长到 1 s，避免刚建立起的 spin 状态被短暂丢检清掉。
+constexpr double kSpinTempLostGraceSec = 1.0;
 // 目标硬锁（ID Lock）的超时解锁帧数：锁定的 ID 连续这么多帧没有有效观测，
-// 就强制解除锁定并清空滤波器，允许重新挑选目标（防止目标跑掉后死锁）。
-// 仿真约 40 fps，20 帧 ≈ 0.5 s。
+// 就强制解除锁定并清空滤波器（仿真约 40 fps，20 帧 ≈ 0.5 s）。
 constexpr int kIdLockLostFrames = 20;
+// 旋转模式下检测断续更明显，解锁超时也放宽（约 1.5 s）。
+constexpr int kIdLockLostFramesSpin = 60;
 
 // ---------------- 解算前 / 后的筛选阈值 ----------------
 constexpr double kMinQuadAreaPx2 = 250.0;       // 角点围成的面积下限，过滤碎片误检
@@ -91,75 +85,136 @@ constexpr double kMaxAspectRatio = 3.0;         // 角点包围框宽高比上�
 constexpr double kMinRangeM = 0.3;              // 过近视为异常（例如自家装甲板）
 constexpr double kMaxRangeM = 25.0;             // 过远视为异常
 constexpr double kMaxReprojectionRmsPx = 12.0;  // PnP 重投影误差上限
-constexpr double kPlateSizeTolerance = 0.45;    // 反投影板宽/高与实物尺寸的最大相对误差
+
+// ---------------- 平面 PnP / yaw 二义性 ----------------
+// 装甲板接近正对相机时，IPPE 的两个解重投影误差只差零点几像素，单帧噪声会让
+// 板 yaw 在两个解之间跳变。重投影误差差小于该值就视为"二义"，改用多帧一致性选解。
+constexpr double kYawAmbiguityRmsPx = 0.35;
+// 多帧一致性选解时的滞回：新解必须比当前解更接近上一帧 yaw 这么多（rad）才切换。
+constexpr double kYawHintMarginRad = 0.10;
+// 跟踪中已知期望距离时，用于剔除大小板假设错误的解（m）。
+constexpr double kRangeHintToleranceM = 0.20;
 
 // ---------------- 防发散保护 ----------------
-// 观测坐标限幅：解算出的板中心到云台原点的距离超过该值直接丢弃（m）。
-// 比赛场地上目标不会超过 15 m；远处的"观测"基本是误检或 PnP 病态解，
-// 一旦喂给 EKF 会把位置/速度拉到一个非物理的量级，导致滤波器发散且状态机再也回不来。
 constexpr double kMaxObservationRangeM = 15.0;
-// 速度限幅：EKF 平移速度超过该值视为发散并钳制（m/s）。
 constexpr double kMaxVelocityMps = 15.0;
-// 状态健康检查的坐标上限：滤波后的位置超过该距离说明已经发散，强制重置（m）。
 constexpr double kMaxFilteredRangeM = 15.0;
-// LOST 状态看门狗：连续这么多帧没有成功用上任何观测，就强制 resetLock 清空滤波器。
 constexpr int kLostWatchdogFrames = 20;
 
-// ---------------- EKF ----------------
+// ---------------- 平移靶 EKF ----------------
 constexpr double kProcessAccelVar = 4.0;     // 平移机动加速度方差 (m/s^2)^2
-constexpr double kYawAccelVar = 25.0;        // 偏航角加速度方差 (rad/s^2)^2
-constexpr double kMeasurementSigmaM = 0.02;  // PnP 位置量测标准差，m
-// 换板时"lever 方向未知"造成的额外量测标准差（m）：换板瞬间 psi 与真实板位可能差 90°，
-// 该量只影响门限判断的宽容度，不改变滤波器对位置的更新。
-constexpr double kLeverSwitchSigmaM = 0.02;
-// 判定"换板"的角度容差（rad）：候选方位角与当前 psi 的余角小于该值则视为同一块板。
-constexpr double kSwitchBoardTolerance = 0.45;
-// 位置跳变判定阈值（m）：同一块板在相邻帧之间只有毫米级偏差；
-// 换到相邻板时板中心沿圆周跳变 ~2r*sin(45°) ≈ 0.30 m。
-// 这里取 0.30 m，避免把正常的角点噪声/斜视角 PnP 抖动误判成换板。
-constexpr double kBoardSwitchJumpM = 0.30;
-// 换板处理约定（不要在换板时屏蔽观测或清空速度）：
-//   换板时只把偏航角按 90° 整数倍重锚到新板，然后把状态基准从"板中心"换算到"车体中心"，
-//   之后照常把观测喂给 EKF。位置、平移速度 vx/vy、角速度 omega 全部连续，
-//   250 ms 预测既能跟着目标平移，也能跟着目标旋转。
-// 进入车体中心模型后至少保持这么多帧（目标持续旋转时每次换板都会重置，
-// 因此旋转期间会一直保持），避免刚重锚就切回去导致预测框又线性外推。
-constexpr int kVehicleModelHoldFrames = 20;
-// 切回板中心模型的角速度门限（rad/s）：目标基本停转才切回，
-// 否则旋转中的板中心预测仍需要车体中心 + 偏航角模型。
-constexpr double kVehicleModelExitOmega = 0.3;
-// 板中心模式下，用相邻帧板方位角变化估计角速度时的 EMA 系数。
-constexpr double kObservedOmegaAlpha = 0.2;
-// 只有方位角单帧变化小于该值（rad）才用来估计角速度：换板跳变（约 90°）不参与估计。
-constexpr double kObservedOmegaMaxStep = 0.5;
+constexpr double kMeasurementSigmaM = 0.02;  // 最小量测标准差，m
 constexpr double kGateChi2 = 13.8;           // 3 自由度卡方分布 99.9% 分位
 constexpr double kMaxDtSec = 0.5;            // 超过该帧间隔就重置滤波器
+
+// ---------------- 旋转靶 EKF（整车形态） ----------------
+// 状态：[车体中心 c(3), 平移速度 v(3), 半径 r, 车体角 theta, 角速度 omega]
+constexpr double kArmorRadiusM = 0.21;        // 板心到车体中心的水平半径先验，m
+constexpr double kSpinAccelVar = 0.3;         // 车体平移加速度方差 (m/s^2)^2
+constexpr double kSpinRadiusProcessVar = 0.00002;  // 半径随机游走 m^2/s
+constexpr double kSpinYawAccelVar = 9.0;      // 偏航角加速度方差 (rad/s^2)^2
+constexpr double kSpinExitOmega = 0.35;       // 判定"转停"的角速度门限 rad/s
+constexpr int kSpinExitFrames = 30;           // 连续转停多少帧切回平移模型
+constexpr double kSpinAssocGateM = 0.40;      // 候选板与预测板位的最大关联距离，m
+constexpr double kSpinYawSigma = 0.12;        // 板方位角量测标准差，rad
+constexpr double kSpinYawMinFacing = 0.35;    // 板太侧时不用方位角量测（只用量测位置）
+// 方位角残差超过该值（rad）时不使用 yaw 量测：说明候选的板槽位/车体偏航
+// 本来就对不上（例如刚换板、或近正对时 yaw 二义性给错解），
+// 此时强行用 yaw 修正会把 omega 拉飞。
+// 允许到 π/2 附近：旋转模型角速度暂时偏慢时，观测板会落在相邻槽位，
+// 此时 yaw 残差接近 90°。把门限放到 1.0 rad 可用 yaw 把 theta 拉回来；
+// 真正的错关联仍由位置门限和槽位选择挡住。
+constexpr double kSpinYawMaxResidual = 1.00;
+constexpr double kSpinGateChi2 = 18.5;        // 4 自由度卡方分布 99.9% 分位
+// 旋转靶主板切换：主板持续看不到超过该时间，认为它已经转出视野，
+// 改跟踪另一块可见板。主板每次切换 = 车体转过 90°。
+constexpr double kSpinPrimaryLostSec = 0.35;
+// 旋转靶长时间不发生主板切换 -> 目标并没有在转（或转得很慢），切回板心模型。
+// 2 rad/s 时约 0.79 s 换一次板；平移/静止靶永远不会换板。
+constexpr double kSpinNoSwitchExitSec = 2.20;
+// 选择新主板时，候选板至少要有这么多"正对程度"（法线与视线夹角余弦）。
+constexpr double kSpinPrimaryMinFacing = 0.25;
+constexpr double kSpinOmegaMaxEstimate = 6.0;  // 换板间隔估计的角速度上限 rad/s
+constexpr double kObservedOmegaAlpha = 0.2;   // 平移模式下角速度 EMA 系数
+constexpr double kObservedOmegaMaxStep = 0.5; // 单帧方位角变化超过该值不参与角速度估计
+// 换板判定：板心位置相对滤波预测的跳变超过该值。
+// 同一块板相邻帧的预测残差只有毫米~厘米级；目标旋转时换到相邻板，
+// 板心沿圆周跳变 2r*sin(45°) ≈ 0.30 m，取 0.12 m 可留足余量。
+// 注意：旋转靶的可见板始终是"正对相机的那一块"，其法线始终近似指向相机，
+// 所以 yaw 本身几乎不变，不能单独靠 yaw 判断换板，位置跳变才是可靠信号。
+constexpr double kBoardSwitchJumpM = 0.12;
+// 跳变门限随帧间隔放大：检测会隔帧丢失，100 ms 的间隔里平移靶本来就会移动
+// 8 cm；固定 0.12 m 会把正常帧误判成"可疑换板"，进而丢失这一帧量测
+// （表现为 TRACKING/TEMP_LOST 隔帧横跳，开火机会被直接砍半）。
+constexpr double kBoardSwitchSpeedRelMps = 0.8;
+// 换板确认窗口：单帧大跳变后，下一帧必须出现在同一新位置附近才算换板。
+constexpr double kPendingSwitchWindowSec = 0.45;
+constexpr double kPendingSwitchMatchM = 0.25;
+// 两次"位置不同"的换板间隔小于该值，才判定目标是旋转靶（否则只是单次跳变）。
+constexpr double kSwitchRepeatWindowSec = 2.0;
+constexpr double kSwitchRepeatMinMoveM = 0.15;
+// 换板时的距离跳变门限：旋转靶四块板与相机的距离不同（半径 0.21 m，
+// 相邻板深度差可达 ~0.3 m）；平移靶横向运动时距离几乎不变。
+// 用它可以区分"真的换板"与"平移机动/离群造成的板心跳变"。
+constexpr double kSwitchRangeStepM = 0.12;
+// 两次换板的最小间隔：检测本身会连续几帧报同一个新位置，间隔过短的多半是
+// 同一次跳变被重复确认，不能算作"目标在旋转"。
+constexpr double kSwitchMinIntervalSec = 0.40;
+// 第一次检测到换板时角速度没有历史可估，先用一个典型值（rad/s）作为 spin 初值；
+// 之后再换板就可以用"两次换板间隔 = 车体转 90°"来估计 |omega|。
+constexpr double kSpinInitialOmega = 2.0;
+
+// ---------------- PnP 时间平滑 ----------------
+// 自适应指数平滑：alpha 越大越跟随新量测、越小越平滑。
+// 距离越远、重投影误差越大，PnP 抖动越大，alpha 相应减小；旋转快时提高 alpha 减小滞后。
+constexpr double kSmootherResetJumpM = 0.40;  // 新量测离平滑值超过该距离视为换板/换目标
+constexpr double kSmootherAlphaMin = 0.20;
+constexpr double kSmootherAlphaMax = 0.60;
+// 板 yaw 的单次跳变上限（rad）：近正对时 PnP yaw 二义性会造成几十度的假跳变，
+// 超过该值的 yaw 只用于位置更新，不拉平滑器（换板的 90° 跳变也会被挡掉）。
+constexpr double kSmootherMaxYawStep = 0.75;
 
 // ---------------- 关联门限 ----------------
 constexpr double kTrackingGateM = 0.6;       // TRACKING 阶段候选与预测位置的最大距离
 constexpr double kDetectingGateM = 0.9;      // DETECTING / TEMP_LOST 阶段放宽
 constexpr double kTruthAssociateGateM = 1.0; // 实测与真值的关联半径
+// 距离门限：同一辆车的板到相机的距离相差不超过车体半径量级（<0.3 m）。
+// 背景里的哨站/能量机关误检虽然形状像装甲板，但距离会明显不同，
+// 用距离门先挡掉，避免它们被卷进整车模型的更新。
+constexpr double kTranslationRangeGateM = 0.60;
+constexpr double kSpinRangeGateM = 0.80;
 
-// ---------------- 预测 ----------------
+// ---------------- 预测与选板 ----------------
 constexpr double kPredictionHorizonSec = 0.25;  // n = 250 ms，讲义约定
 constexpr std::size_t kMaxPendingPredictions = 64;
-constexpr std::size_t kPredictionErrorWindow = 30;  // 误差平均的样本数
+constexpr std::size_t kPredictionErrorWindow = 30;
+// 选板策略：预测命中时刻（这里用 250 ms 预测时域近似）四块板的朝向，
+// 选与"板心->相机"视线夹角最小（最正对己方）的一块。
+constexpr double kAimMinFacingDot = 0.50;   // cos(60°)：低于该值认为没有可正面命中的板
+constexpr double kAimCenterOmega = 5.0;     // 角速度超过该值直接瞄准中心
+constexpr double kAimSwitchMargin = 0.05;   // 换板滞回：当前板不差太多就保持，避免来回跳
+constexpr int kAimSwitchHoldFrames = 3;     // 新板连续领先这么多帧才真正换板
+// 当前瞄准板的正对程度低于该值（≈72°）时，认为它已经快转到侧面；
+// 一旦本帧丢检进入 TEMP_LOST，就不要再盲推它，直接切到画面里
+// 剩下置信度最高、更正对己方的装甲板。
+constexpr double kTargetFacingHandoffMin = 0.30;
+constexpr double kReplacementMinConfidence = 0.35;
+constexpr double kReplacementMaxDistanceM = 0.80;  // 同一辆车的板之间距离上限
+
+// ---------------- 类型一致性平滑 ----------------
+constexpr std::size_t kClassVoteWindow = 21;  // 编号投票窗口（约 0.5 s）
+constexpr int kClassVoteMin = 5;              // 至少这么多票才采纳多数编号
 
 // ---------------- 绘制 ----------------
 const cv::Scalar kColorEstimated(0, 255, 255);  // EKF 估计框：黄
 const cv::Scalar kColorPredicted(0, 165, 255);  // 250 ms 预测框：橙
+const cv::Scalar kColorVehicle(255, 255, 0);    // 旋转中心 / 四块板预测位置：青
+const cv::Scalar kColorAim(0, 255, 0);          // 选中的板：绿
 const cv::Scalar kColorText(255, 255, 255);
 const cv::Scalar kColorShadow(0, 0, 0);
-// 跟踪框画线：细线（1 px）能让框紧贴装甲板轮廓，不会因为笔画宽度"长大一圈"。
-// kQuadInsetPx 把四角向内收一点，抵消笔画以折线为中心向两侧展开的半个线宽。
 constexpr int kLineThickness = 1;
 constexpr float kQuadInsetPx = 0.75f;
-// 侧面视角判定角度（°）：板外法线与相机视线的夹角超过该值即视为接近侧面，
-// 此时 EKF 的 3D 中心投影与检测框（可见面积的 2D 中心）会明显错位，
-// 画框基准改为直接对齐本帧绿框中心。
 constexpr double kSideViewYawDeg = 45.0;
-// 参考（绿框）尺寸小于该像素数时不做形状替换：太远的板检测框只有几个像素，
-// 用它去缩放 EKF/预测框只会放大噪声。
 constexpr float kMinReferenceBoxPx = 4.0f;
 constexpr double kFontScale = 0.55;
 constexpr int kFontThickness = 1;
@@ -172,13 +227,11 @@ constexpr int kPanelMarginPx = 12;
 
 inline double rad2deg(double rad) { return rad * 180.0 / kPi; }
 
-// 云台姿态四元数。约定与第二讲 IO 构造 SensorData::imu_q 完全一致：
-//     q = Rz(yaw) * Ry(pitch) * Rx(-roll)
-// 这里只在画真值误差时用它把相机系换算回云台系，保证与解算链路一致。
-Eigen::Quaterniond gimbalQuat(double roll_rad, double pitch_rad, double yaw_rad) {
-  return Eigen::AngleAxisd(yaw_rad, Eigen::Vector3d::UnitZ()) *
-         Eigen::AngleAxisd(pitch_rad, Eigen::Vector3d::UnitY()) *
-         Eigen::AngleAxisd(-roll_rad, Eigen::Vector3d::UnitX());
+// 把角度归一到 [-pi, pi]
+double wrapAngle(double a) {
+  a = std::fmod(a + kPi, 2.0 * kPi);
+  if (a < 0.0) a += 2.0 * kPi;
+  return a - kPi;
 }
 
 // 相机外参：p_gimbal = R_c2g * p_camera + t_c2g（configs/simulation.yaml）
@@ -199,28 +252,48 @@ struct CameraExtrinsic {
   }
 };
 
-// 控制台摘要（每帧不做，避免刷屏拖慢演示）。
-// 设置环境变量 LESSON04_DEBUG=1 可额外打印每帧候选与关联细节，便于现场调参。
 bool debugEnabled() {
   static const bool enabled = std::getenv("LESSON04_DEBUG") != nullptr;
   return enabled;
 }
 
-// EKF 状态健康检查：任何 NaN/Inf，或者位置/速度超出物理极限，
-// 都视为滤波器已经发散，需要强制 resetLock 重新开始。
-bool filterHealthy(const TargetEkf& ekf) {
+// 平移滤波器健康检查
+bool plateHealthy(const PlateEkf& ekf) {
   if (!ekf.initialized) return true;
   if (!ekf.x.allFinite() || !ekf.P.allFinite()) return false;
-  const Eigen::Vector3d c = ekf.x.head<3>();
-  const Eigen::Vector3d v = ekf.x.segment<3>(3);
-  if (!(c.norm() <= kMaxFilteredRangeM)) return false;
-  if (!(v.norm() <= kMaxVelocityMps)) return false;
+  if (!(ekf.position().norm() <= kMaxFilteredRangeM)) return false;
+  if (!(ekf.velocity().norm() <= kMaxVelocityMps)) return false;
   return true;
 }
 
-// 速度限幅：把平移速度钳制在物理极限内（只处理已经有限的向量）。
-void clampVelocity(TargetEkf& ekf) {
-  Eigen::Vector3d v = ekf.x.segment<3>(3);
+// 旋转滤波器健康检查
+bool spinHealthy(const SpinEkf& ekf) {
+  if (!ekf.initialized) return true;
+  if (!ekf.x.allFinite() || !ekf.P.allFinite()) return false;
+  if (!(ekf.center().norm() <= kMaxFilteredRangeM)) return false;
+  if (!(ekf.velocity().norm() <= kMaxVelocityMps)) return false;
+  if (!(ekf.radius() >= SpinEkf::kMinRadiusM && ekf.radius() <= SpinEkf::kMaxRadiusM)) {
+    return false;
+  }
+  if (!(std::abs(ekf.omega()) <= SpinEkf::kMaxOmegaRadps)) return false;
+  return true;
+}
+
+void clampPlateVelocity(PlateEkf& ekf) {
+  Eigen::Vector3d v = ekf.velocity();
+  const double speed = v.norm();
+  if (!(speed <= kMaxVelocityMps)) {
+    if (speed > 0.0 && std::isfinite(speed)) {
+      v *= kMaxVelocityMps / speed;
+      ekf.x.tail<3>() = v;
+    } else {
+      ekf.x.tail<3>().setZero();
+    }
+  }
+}
+
+void clampSpinVelocity(SpinEkf& ekf) {
+  Eigen::Vector3d v = ekf.velocity();
   const double speed = v.norm();
   if (!(speed <= kMaxVelocityMps)) {
     if (speed > 0.0 && std::isfinite(speed)) {
@@ -234,7 +307,6 @@ void clampVelocity(TargetEkf& ekf) {
 
 // 4 个角点是否构成一个面积可接受的凸四边形（解算前的粗筛）。
 bool quadPlausible(const std::array<cv::Point2f, 4>& corners) {
-  // 面积（shoelace）
   double area2 = 0.0;
   for (int i = 0; i < 4; ++i) {
     const cv::Point2f& a = corners[i];
@@ -243,7 +315,6 @@ bool quadPlausible(const std::array<cv::Point2f, 4>& corners) {
   }
   if (std::abs(area2) * 0.5 < kMinQuadAreaPx2) return false;
 
-  // 包围框宽高比
   const cv::Rect2f box = cv::boundingRect(std::vector<cv::Point2f>(corners.begin(), corners.end()));
   if (box.width < 4.0f || box.height < 4.0f) return false;
   const double ratio = static_cast<double>(box.width) / box.height;
@@ -255,14 +326,13 @@ std::vector<cv::Point3f> armorObjectPoints(double half_w, double half_h) {
   const auto fw = static_cast<float>(half_w);
   const auto fh = static_cast<float>(half_h);
   return {
-      cv::Point3f(-fw, -fh, 0.f),  // 左上
-      cv::Point3f(fw, -fh, 0.f),   // 右上
-      cv::Point3f(fw, fh, 0.f),    // 右下
-      cv::Point3f(-fw, fh, 0.f),   // 左下
+      cv::Point3f(-fw, -fh, 0.f),
+      cv::Point3f(fw, -fh, 0.f),
+      cv::Point3f(fw, fh, 0.f),
+      cv::Point3f(-fw, fh, 0.f),
   };
 }
 
-// PnP 解算结果。rvec 为装甲板系到相机光学系的旋转向量，tvec 为板中心在相机系的位置。
 struct PnpResult {
   bool ok = false;
   cv::Vec3d rvec{};
@@ -270,58 +340,84 @@ struct PnpResult {
   double reprojection_rms_px = 0.0;
 };
 
-// 讲义第 1 项的 PnP：
-//   solvePnP(object_points, armor.points, K, D, rvec, tvec)
-// 得到装甲板坐标系到相机的旋转 rvec，以及装甲板系原点（板中心）在相机系下的位置 tvec。
-// half_w / half_h 是当前假设的装甲板半宽/半高（尺寸歧义见上方说明）。
-PnpResult solveArmorPnp(const Armor& armor, const CameraCalibration& calibration, double half_w,
-                        double half_h) {
-  PnpResult result;
-  if (!calibration.valid()) return result;
-
-  const std::vector<cv::Point3f> object_points = armorObjectPoints(half_w, half_h);
-  std::vector<cv::Point2f> image_points(armor.corners.begin(), armor.corners.end());
-
-  // 4 个共面点优先用 IPPE（专为平面标定板设计，对平面二义性更稳），失败再退回迭代法。
-  bool ok = cv::solvePnP(object_points, image_points, calibration.matrix, calibration.distortion,
-                         result.rvec, result.tvec, false, cv::SOLVEPNP_IPPE);
-  if (!ok) {
-    ok = cv::solvePnP(object_points, image_points, calibration.matrix, calibration.distortion,
-                      result.rvec, result.tvec, false, cv::SOLVEPNP_ITERATIVE);
-  }
-  if (!ok) return result;
-
-  // 重投影误差：位姿好坏的直接度量，也是筛选误检的重要依据。
+// 一组位姿假设的重投影 RMS（像素）
+double reprojectionRms(const std::vector<cv::Point3f>& object_points,
+                       const std::vector<cv::Point2f>& image_points, const cv::Vec3d& rvec,
+                       const cv::Vec3d& tvec, const CameraCalibration& calibration) {
   std::vector<cv::Point2f> projected;
-  cv::projectPoints(object_points, result.rvec, result.tvec, calibration.matrix,
-                    calibration.distortion, projected);
+  cv::projectPoints(object_points, rvec, tvec, calibration.matrix, calibration.distortion,
+                    projected);
   double sum_sq = 0.0;
-  for (int i = 0; i < 4; ++i) {
+  for (std::size_t i = 0; i < object_points.size(); ++i) {
     const cv::Point2f d = projected[i] - image_points[i];
     sum_sq += static_cast<double>(d.x) * d.x + static_cast<double>(d.y) * d.y;
   }
-  result.reprojection_rms_px = std::sqrt(sum_sq / 4.0);
-  result.ok = true;
-  return result;
+  return std::sqrt(sum_sq / static_cast<double>(object_points.size()));
+}
+
+// 求出一块板在给定物理尺寸下的**全部** PnP 解（IPPE 通常给出 2 个）。
+//
+// 装甲板接近正对相机时，平面 PnP 有两个几乎等价的解：板可以向"左倾"也可以
+// 向"右倾"，二者重投影误差差别很小，单帧噪声会让解来回跳，表现为板 yaw 突跳。
+// 这里保留全部解，由调用方结合重投影误差 + 多帧 yaw 一致性来选择（见
+// buildObservation）。IPPE 失败时退回迭代法（只给一个解）。
+std::vector<PnpResult> solveArmorPnpAll(const Armor& armor,
+                                        const CameraCalibration& calibration, double half_w,
+                                        double half_h) {
+  std::vector<PnpResult> results;
+  if (!calibration.valid()) return results;
+
+  const std::vector<cv::Point3f> object_points = armorObjectPoints(half_w, half_h);
+  const std::vector<cv::Point2f> image_points(armor.corners.begin(), armor.corners.end());
+
+  const auto append = [&](const cv::Vec3d& rvec, const cv::Vec3d& tvec) {
+    PnpResult result;
+    result.ok = true;
+    result.rvec = rvec;
+    result.tvec = tvec;
+    result.reprojection_rms_px =
+        reprojectionRms(object_points, image_points, rvec, tvec, calibration);
+    results.push_back(result);
+  };
+
+  std::vector<cv::Mat> rvecs;
+  std::vector<cv::Mat> tvecs;
+  const int count = cv::solvePnPGeneric(object_points, image_points, calibration.matrix,
+                                        calibration.distortion, rvecs, tvecs, false,
+                                        cv::SOLVEPNP_IPPE, cv::noArray(), cv::noArray(),
+                                        cv::noArray());
+  for (int i = 0; i < count; ++i) {
+    const double* r = rvecs[static_cast<std::size_t>(i)].ptr<double>();
+    const double* t = tvecs[static_cast<std::size_t>(i)].ptr<double>();
+    append(cv::Vec3d(r[0], r[1], r[2]), cv::Vec3d(t[0], t[1], t[2]));
+  }
+  if (results.empty()) {
+    // 退化/共线等情况 IPPE 可能失败，退回迭代法
+    cv::Vec3d rvec;
+    cv::Vec3d tvec;
+    if (cv::solvePnP(object_points, image_points, calibration.matrix, calibration.distortion,
+                     rvec, tvec, false, cv::SOLVEPNP_ITERATIVE)) {
+      append(rvec, tvec);
+    }
+  }
+  return results;
 }
 
 // 装甲板编号 -> 威胁权重（数字越小越优先打击）。
-// 讲义："优先排威胁比较大的……3、4 号步兵和 7 号哨兵会打你；2 号工程有时候是无敌的，不要打它"。
-// 模型输出的 class_id 即装甲板编号，无法识别时为 -1。
 int threatRank(int class_id) {
   switch (class_id) {
-    case 3:  // 步兵
-    case 4:  // 步兵
-    case 5:  // 步兵
-    case 7:  // 哨兵
+    case 3:
+    case 4:
+    case 5:
+    case 7:
       return 0;
-    case 1:  // 英雄
-    case 6:  // 备用步兵编号
+    case 1:
+    case 6:
       return 1;
-    case 2:  // 工程（可能无敌）
+    case 2:
       return 3;
     default:
-      return 2;  // 0 号 / 未知编号，中性
+      return 2;
   }
 }
 
@@ -329,12 +425,9 @@ int threatRank(int class_id) {
 //                          /tf 真值（仅用于误差展示）
 // ===========================================================================
 
-// 把 GroundTruth（一张 tf 树）解析成"装甲板中心在相机光学系下的位置"。
 struct TruthFrame {
   bool valid = false;
   Eigen::Isometry3d map_from_camera = Eigen::Isometry3d::Identity();
-  // 4 字节对齐的固定尺寸 Eigen 类型不能放进普通 std::vector（对齐要求），
-  // 因此这里显式指定 Eigen 的对齐分配器。
   std::vector<Eigen::Vector3d, Eigen::aligned_allocator<Eigen::Vector3d>> armor_centers_camera;
 };
 
@@ -345,7 +438,6 @@ Eigen::Isometry3d toIsometry(const Eigen::Vector3d& t, const Eigen::Matrix3d& R)
   return m;
 }
 
-// 求 root 系下 child 的位姿（root_from_child）。tf 树可能缺少节点，失败返回 false。
 bool lookupTf(const GroundTruth& gt, const std::string& root, const std::string& child,
               Eigen::Isometry3d& root_from_child) {
   root_from_child = Eigen::Isometry3d::Identity();
@@ -375,26 +467,16 @@ TruthFrame buildTruthFrame(const GroundTruth& gt) {
 
   const Eigen::Isometry3d camera_from_map = truth.map_from_camera.inverse();
   for (const TfTransform& item : gt.transforms) {
-    if (item.child.rfind("armor_", 0) != 0) continue;  // 只看 armor_* 坐标系
+    if (item.child.rfind("armor_", 0) != 0) continue;
     truth.armor_centers_camera.push_back(camera_from_map * item.translation);
   }
   truth.valid = !truth.armor_centers_camera.empty();
   return truth;
 }
 
-// 在真值装甲板里找与给定相机系位置最近的一块（同一车型的 4 块板之间距离约 0.2 m，
-// 与 mm 级解算误差相比是明显可分的）。max_dist_m 用来避免张冠李戴。
 bool nearestTruthArmor(const TruthFrame& truth, const Eigen::Vector3d& p_camera, double max_dist_m,
                        Eigen::Vector3d& out) {
   if (!truth.valid) return false;
-
-  // 注意：tf 里的 "armor_*" 是仿真装甲节点（CENTER）的坐标，它不是检测网络
-  // 四个关键点所围成的"灯条几何中心"。两者之间存在一个固定偏置：实测在 2.7 m
-  // 处约 38 mm，方向沿装甲板竖直方向（真值节点比灯条中心更靠下）。
-  // 因此本程序同时显示三组误差：
-  //   - 3D 位姿误差：含该固定偏置，是最严格的整体误差；
-  //   - 测距误差：只比距离，偏置沿视线方向影响很小，能反映 PnP 的真实测距精度；
-  //   - 重投影误差：完全不含真值口径问题，反映位姿与图像角点的自洽程度。
   Eigen::Vector3d best_p = Eigen::Vector3d::Zero();
   double best = std::numeric_limits<double>::max();
   for (const Eigen::Vector3d& p : truth.armor_centers_camera) {
@@ -409,35 +491,21 @@ bool nearestTruthArmor(const TruthFrame& truth, const Eigen::Vector3d& p_camera,
   return true;
 }
 
-// 大小板判定。
+// 大小板判定（类型一致性的一部分）。
 //
-// 检测模型给的 large_armor 由角点包围框的长宽比近似而来（见第三讲），在斜视角下
-// 不可靠：本场景的 3 号 / 4 号小装甲板会被判成"大板"，若信它会直接让 PnP 距离偏大
-// 1.67 倍。这里改用编号先验：英雄（1 号）与基地大装甲（7 号）用大板，其余用小装甲。
-// 编号未知（-1）时才退回检测模型的比例判断。
-bool armorIsLarge(int class_id, bool detector_large_flag) {
-  if (class_id < 0) return detector_large_flag;
-  return class_id == 1 || class_id == 7;
-}
+// 大板只可能出现在 1 号英雄 / 7 号基地上。问题在于两个先验都不可靠：
+//   - 检测模型的 large_armor 由包围框长宽比近似而来，斜视角下会把小装甲标成大板；
+//   - 数字分类在运动模糊时会把 2 号读成 1 号（本仿真里非常常见）。
+// 如果相信"分类成 1 号 -> 大板"，PnP 会选到距离大 1.6 倍的解，而且大板解的
+// 重投影误差有时反而更小（平面 PnP 的尺度+倾角可以互相补偿），跟踪会彻底跑偏。
+//
+// 训练场的三台靶车（3/4/2 号）全部是小装甲，因此这里只用无歧义的先验：
+// 只有 7 号（基地）按大板处理。英雄大板需要一个可靠的尺寸判据（例如已知
+// 车型或测距）再启用，不能只凭编号 1。
+bool armorIsLarge(int class_id) { return class_id == 7; }
 
-// ---------------------------------------------------------------------------
-// 装甲板的圆周偏差（lever）与"板方位角"
-//
-// 讲义图纸与 vehicle.glb 都表明：4 块装甲板分布在车体四周，板中心到车体中心的水平
-// 半径约 0.21 m，板面朝外、按 90° 等间隔布置。因此"板中心 = 车体中心 + Rz(psi)*lever"，
-// 其中 psi 就是**当前这块板法线在世界系中的方位角**，lever 取 (r, 0, 0)。
-//
-// 把 psi 理解成"车体偏航角（模 90°）"是等价的：目标原地旋转时 psi 以车体角速度变化，
-// 板中心便沿圆周运动。这样做的好处是不需要知道当前看到的是四块板中的第几块，
-// 也不需要把编号和板位绑定；换板时 psi 会跳 90° 的整数倍，见 reanchor 的处理。
-constexpr double kArmorRadiusM = 0.21;  // 板中心到车体中心的水平半径，m
-constexpr double kPlateNormalSign = 1.0;
-
-// 从 PnP 位姿求这块板"外法线"在世界系的方位角（绕 z）。
-// rvec 是"装甲板系 -> 相机系"的旋转。装甲板系的 z 轴只保证与板面垂直，
-// 其符号取决于 object points 的绕向约定；而"外法线"必须指向观测者（相机），
-// 所以这里用"板正面朝向相机"这一几何事实来确定符号：
-//   dot(n, camera - plate_position) > 0
+// 由 PnP 位姿求这块板"外法线"在世界系的方位角（绕 z）。
+// 用"板正面朝向相机"这一几何事实确定法线符号。
 bool armorNormalAngle(const cv::Vec3d& rvec, const Eigen::Matrix3d& world_from_camera,
                       const Eigen::Vector3d& armor_position_world,
                       const Eigen::Vector3d& camera_position_world, double& normal_angle) {
@@ -448,10 +516,9 @@ bool armorNormalAngle(const cv::Vec3d& rvec, const Eigen::Matrix3d& world_from_c
     for (int j = 0; j < 3; ++j) R_b2c(i, j) = r_b2c(i, j);
 
   const Eigen::Matrix3d R_b2w = world_from_camera * R_b2c;
-  Eigen::Vector3d n = R_b2w.col(2) * kPlateNormalSign;  // 装甲板系 z 轴 -> 板面法线
+  Eigen::Vector3d n = R_b2w.col(2);
   if (!n.allFinite()) return false;
 
-  // 外法线应指向相机
   const Eigen::Vector3d to_camera = camera_position_world - armor_position_world;
   if (n.dot(to_camera) < 0.0) n = -n;
 
@@ -462,17 +529,12 @@ bool armorNormalAngle(const cv::Vec3d& rvec, const Eigen::Matrix3d& world_from_c
   return true;
 }
 
-// 由"板法线方位角 psi"重建标准装甲板的三维姿态（装甲板系 -> 世界系）。
-// 约定与 object points 一致：
-//   板系 z 轴 = 板面法线（指向板内，与 armNormal 的符号约定配合）
-//   板系 y 轴 = 板面竖直向下（世界 -z）
-//   板系 x 轴 = y × z（右手系，沿板面水平）
-// 由这三个轴组成列向量即得到 R_b2w。
+// 由"板方位角 psi"重建标准装甲板的三维姿态（装甲板系 -> 世界系）。
 Eigen::Matrix3d plateWorldRotationFromYaw(double psi) {
-  const Eigen::Vector3d normal(std::cos(psi), std::sin(psi), 0.0);  // 板外法线
-  const Eigen::Vector3d z_axis = -normal;                          // 板系 z 指向板内
-  const Eigen::Vector3d y_axis(0.0, 0.0, -1.0);                    // 板系 y 朝下
-  const Eigen::Vector3d x_axis = y_axis.cross(z_axis);             // 板系 x 沿板面水平
+  const Eigen::Vector3d normal(std::cos(psi), std::sin(psi), 0.0);
+  const Eigen::Vector3d z_axis = -normal;
+  const Eigen::Vector3d y_axis(0.0, 0.0, -1.0);
+  const Eigen::Vector3d x_axis = y_axis.cross(z_axis);
   Eigen::Matrix3d R;
   R.col(0) = x_axis;
   R.col(1) = y_axis;
@@ -480,19 +542,87 @@ Eigen::Matrix3d plateWorldRotationFromYaw(double psi) {
   return R;
 }
 
-// 画框形状对齐（纯可视化，不参与任何滤波/预测计算）：
-// 3D 模型投影出的四边形只用来提供"框中心"（板中心的准确位置），
-// 框的尺寸与倾角直接复用神经网络检测框（绿框）的 2D 形状。
-// 这样黄框/橙框的尺寸与长宽比必然和绿框一致，不会因为 3D 模型重建的
-// 透视/偏航误差把小板画成"瘦长型"。
+// 3x3 旋转矩阵 -> 旋转向量（OpenCV 的 Rodrigues 约定）
+cv::Vec3d rotationToRvec(const Eigen::Matrix3d& R) {
+  cv::Matx33d m;
+  for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 3; ++j) m(i, j) = R(i, j);
+  cv::Vec3d rvec;
+  cv::Rodrigues(cv::Mat(m), rvec);
+  return rvec;
+}
+
+// 固定板心位置、只绕竖直轴转 yaw 时的四角点重投影 RMS。
+double plateYawReprojectionRms(const std::vector<cv::Point3f>& object_points,
+                               const std::array<cv::Point2f, 4>& corners, double yaw,
+                               const Eigen::Matrix3d& world_from_camera,
+                               const Eigen::Vector3d& p_camera,
+                               const CameraCalibration& calibration) {
+  const Eigen::Matrix3d R_b2c = world_from_camera.transpose() * plateWorldRotationFromYaw(yaw);
+  const cv::Vec3d rvec = rotationToRvec(R_b2c);
+  const cv::Vec3d tvec(p_camera.x(), p_camera.y(), p_camera.z());
+  std::vector<cv::Point2f> projected;
+  cv::projectPoints(object_points, rvec, tvec, calibration.matrix, calibration.distortion,
+                    projected);
+  double sum_sq = 0.0;
+  const std::size_t count = std::min(corners.size(), projected.size());
+  for (std::size_t i = 0; i < count; ++i) {
+    const cv::Point2f d = projected[i] - corners[i];
+    sum_sq += static_cast<double>(d.x) * d.x + static_cast<double>(d.y) * d.y;
+  }
+  return std::sqrt(sum_sq / static_cast<double>(std::max<std::size_t>(count, 1)));
+}
+
+// 用重投影误差搜索板方位角（借鉴实车 Solver::optimize_yaw）。
+// 固定 PnP 解出的板心位置，只让装甲板绕竖直轴旋转，取四角点重投影 RMS 最小的 yaw。
+// 平面 PnP 在近正对时存在镜像二义，直接相信 IPPE 的旋转会让板 yaw 在两个解之间跳；
+// 位置固定后，yaw 会改变矩形在图像里的梯形畸变，重投影误差对它是敏感的，因此
+// 搜索得到的 yaw 比 IPPE 的旋转更稳定。
+// search_deg: 搜索半宽；coarse_deg: 粗搜步长；fine_range_deg>0 时在最优点附近细搜 0.1°。
+double refinePlateYaw(const std::array<cv::Point2f, 4>& corners, double half_w, double half_h,
+                      const Eigen::Matrix3d& world_from_camera,
+                      const Eigen::Vector3d& p_camera, double yaw_hint,
+                      const CameraCalibration& calibration, double search_deg,
+                      double coarse_deg, double fine_range_deg) {
+  if (!calibration.valid()) return yaw_hint;
+  const std::vector<cv::Point3f> object_points = armorObjectPoints(half_w, half_h);
+  const double range = search_deg * kPi / 180.0;
+  const double step = std::max(coarse_deg, 0.1) * kPi / 180.0;
+  const int count = std::max(1, static_cast<int>(std::round(2.0 * range / step)));
+
+  double best_yaw = yaw_hint;
+  double best_rms = std::numeric_limits<double>::max();
+  for (int i = 0; i <= count; ++i) {
+    const double yaw = wrapAngle(yaw_hint - range + i * step);
+    const double rms = plateYawReprojectionRms(object_points, corners, yaw, world_from_camera,
+                                               p_camera, calibration);
+    if (rms < best_rms) {
+      best_rms = rms;
+      best_yaw = yaw;
+    }
+  }
+
+  if (fine_range_deg > 0.0) {
+    const double fine_range = fine_range_deg * kPi / 180.0;
+    const double fine_step = 0.1 * kPi / 180.0;
+    const int fine_count = std::max(1, static_cast<int>(std::round(2.0 * fine_range / fine_step)));
+    const double center = best_yaw;
+    for (int i = 0; i <= fine_count; ++i) {
+      const double yaw = wrapAngle(center - fine_range + i * fine_step);
+      const double rms = plateYawReprojectionRms(object_points, corners, yaw, world_from_camera,
+                                                 p_camera, calibration);
+      if (rms < best_rms) {
+        best_rms = rms;
+        best_yaw = yaw;
+      }
+    }
+  }
+  return best_yaw;
+}
+
+// 画框形状对齐（纯可视化）：投影只提供框中心，尺寸/倾角沿用当前检测框。
 std::array<cv::Point2f, 4> matchReferenceShape(const std::array<cv::Point2f, 4>& projected,
                                                const std::array<cv::Point2f, 4>& reference) {
-  // 注意：这里刻意不用 cv::minAreaRect / cv::boxPoints。
-  // 它们内部会按点集创建 cv::Mat，一旦点集退化（全 0、NaN 或尺寸为 0）就会触发
-  // OpenCV 的 "(-215:Assertion failed) d == 2 || sizes[0]*sizes[1] == 0" 崩溃。
-  // 改用纯算术：所有输入先做有限性检查，输出直接用四个角拼出来。
-
-  // 1) 投影框中心 = 四角均值；出现非有限值就放弃替换。
   cv::Point2f center(0.f, 0.f);
   for (const cv::Point2f& p : projected) {
     if (!std::isfinite(p.x) || !std::isfinite(p.y)) return projected;
@@ -500,7 +630,6 @@ std::array<cv::Point2f, 4> matchReferenceShape(const std::array<cv::Point2f, 4>&
   }
   center *= 0.25f;
 
-  // 2) 参考框（绿框）的轴对齐宽高；同样做有限性检查。
   float min_x = std::numeric_limits<float>::max();
   float min_y = std::numeric_limits<float>::max();
   float max_x = -std::numeric_limits<float>::max();
@@ -514,10 +643,8 @@ std::array<cv::Point2f, 4> matchReferenceShape(const std::array<cv::Point2f, 4>&
   }
   const float width = max_x - min_x;
   const float height = max_y - min_y;
-  // 板太远、绿框只有几个像素（或退化）时不做替换，避免噪声放大和零尺寸矩阵。
   if (!(width >= kMinReferenceBoxPx) || !(height >= kMinReferenceBoxPx)) return projected;
 
-  // 3) 以投影中心为心、绿框宽高为尺寸，生成轴对齐的四角（左上、右上、右下、左下）。
   const float hw = 0.5f * width;
   const float hh = 0.5f * height;
   return {
@@ -528,92 +655,527 @@ std::array<cv::Point2f, 4> matchReferenceShape(const std::array<cv::Point2f, 4>&
   };
 }
 
-// 3x3 旋转矩阵 -> 旋转向量（OpenCV 的 Rodrigues 约定）
-cv::Vec3d rotationToRvec(const Eigen::Matrix3d& R) {
-  cv::Matx33d m;
-  for (int i = 0; i < 3; ++i)
-    for (int j = 0; j < 3; ++j) m(i, j) = R(i, j);
-  cv::Vec3d rvec;
-  cv::Rodrigues(cv::Mat(m), rvec);
-  return rvec;
-}
-
 // 把一块"筛选通过"的检测结果变成完整观测（含 PnP 与坐标系换算）。
-// 步骤：图像角点 -> PnP（解出板位姿） -> 世界系位置 -> 板法线方位角（EKF 的偏航状态）。
+//
+// 这里同时解决两类歧义：
+//   1) 大小板歧义：allow_large 时才额外尝试大板尺寸。训练场的靶车都是小板，
+//      编号误分类成 1 号也不会把板宽当成 225 mm。
+//   2) 板 yaw 的平面二义性：IPPE 的两个解都保留，先用重投影误差圈出"差不多好"
+//      的候选，再用跟踪预测的距离（区分大小板/深度）和上一帧的板方位角
+//      （多帧一致性）挑出正确解。
 bool buildObservation(const Armor& armor, const CameraCalibration& calibration,
                       const CameraExtrinsic& extrinsic, const Eigen::Matrix3d& world_from_camera,
-                      const Eigen::Matrix3d& world_from_gimbal, ArmorObservation& out) {
-  // 大小板：按编号先验决定物理尺寸（见 armorIsLarge 的说明）。
-  // PnP 用灯条外缘尺寸、画框用讲义标称尺寸，两者分开。
-  const bool large = armorIsLarge(armor.class_id, armor.large_armor);
-  const ArmorSize size = armorSizeOf(large);
+                      const Eigen::Matrix3d& world_from_gimbal,
+                      const Eigen::Vector3d& camera_world, bool allow_large,
+                      double expected_range_m, bool has_expected_range, double expected_yaw,
+                      bool has_expected_yaw, ArmorObservation& out) {
+  struct Hypothesis {
+    bool large = false;
+    PnpResult pnp;
+    Eigen::Vector3d tvec_camera = Eigen::Vector3d::Zero();
+    Eigen::Vector3d position_world = Eigen::Vector3d::Zero();
+    double range_m = 0.0;
+    double yaw = 0.0;
+    double facing = 1.0;
+  };
 
-  const PnpResult pnp =
-      solveArmorPnp(armor, calibration, size.pnp_half_w, size.pnp_half_h);
-  if (!pnp.ok) return false;
+  std::vector<Hypothesis> hypotheses;
+  for (int size_index = 0; size_index < (allow_large ? 2 : 1); ++size_index) {
+    const bool large = size_index == 1;
+    const ArmorSize size = armorSizeOf(large);
+    for (const PnpResult& pnp : solveArmorPnpAll(armor, calibration, size.pnp_half_w,
+                                                 size.pnp_half_h)) {
+      if (!pnp.ok) continue;
+      const bool depth_ok = pnp.tvec[2] > kMinRangeM && pnp.tvec[2] <= kMaxRangeM;
+      const bool reproj_ok = pnp.reprojection_rms_px <= kMaxReprojectionRmsPx;
+      if (!depth_ok || !reproj_ok) continue;
 
-  // 解算后筛选：深度与重投影。重投影误差直接反映角点与位姿是否自洽，
-  // 是拒绝"形状不像装甲板"的误检最有效的一道关。
-  const bool depth_ok = pnp.tvec[2] > kMinRangeM && pnp.tvec[2] <= kMaxRangeM;
-  const bool reproj_ok = pnp.reprojection_rms_px <= kMaxReprojectionRmsPx;
-  if (!depth_ok || !reproj_ok) {
+      Hypothesis hypothesis;
+      hypothesis.large = large;
+      hypothesis.pnp = pnp;
+      const Eigen::Vector3d tvec_camera(pnp.tvec[0], pnp.tvec[1], pnp.tvec[2]);
+      hypothesis.tvec_camera = tvec_camera;
+      const Eigen::Vector3d position_world = world_from_gimbal * extrinsic.cameraToGimbal(tvec_camera);
+      const Eigen::Vector3d p_gimbal = extrinsic.cameraToGimbal(tvec_camera);
+      const bool finite_ok =
+          tvec_camera.allFinite() && position_world.allFinite() && pnp.rvec[0] == pnp.rvec[0] &&
+          pnp.rvec[1] == pnp.rvec[1] && pnp.rvec[2] == pnp.rvec[2];
+      if (!finite_ok || !(p_gimbal.norm() <= kMaxObservationRangeM) ||
+          !(position_world.norm() <= kMaxObservationRangeM)) {
+        continue;
+      }
+      double normal_angle = 0.0;
+      if (!armorNormalAngle(pnp.rvec, world_from_camera, position_world, camera_world,
+                            normal_angle)) {
+        continue;
+      }
+      // 用重投影搜索修正板方位角：IPPE 的旋转在近正对时会镜像跳变，
+      // 而位置通常比旋转稳得多。粗搜（3°）先让后续的多帧一致性比较用上可靠 yaw。
+      normal_angle = refinePlateYaw(armor.corners, size.pnp_half_w, size.pnp_half_h,
+                                    world_from_camera, tvec_camera, normal_angle, calibration,
+                                    70.0, 3.0, 0.0);
+      hypothesis.position_world = position_world;
+      hypothesis.range_m = p_gimbal.norm();
+      hypothesis.yaw = normal_angle;
+      hypothesis.facing =
+          (world_from_camera.transpose() *
+           Eigen::Vector3d(std::cos(normal_angle), std::sin(normal_angle), 0.0))
+              .dot(-tvec_camera.normalized());
+      hypotheses.push_back(hypothesis);
+    }
+  }
+
+  if (hypotheses.empty()) {
     if (debugEnabled()) {
-      std::fprintf(stderr,
-                   "[dbg]   reject cls=%d big=%d w=%.3f depth=%s(%.2f) reproj=%s(%.2f)\n",
-                   armor.class_id, static_cast<int>(large), 2.0 * size.pnp_half_w,
-                   depth_ok ? "ok" : "BAD", pnp.tvec[2], reproj_ok ? "ok" : "BAD",
-                   pnp.reprojection_rms_px);
+      std::fprintf(stderr, "[dbg]   reject cls=%d (no valid pnp solution)\n", armor.class_id);
     }
     return false;
   }
 
+  // 1) 重投影误差最低的解，以及"二义带"（误差与它相差很小的解）。
+  std::size_t best_rms_index = 0;
+  for (std::size_t i = 1; i < hypotheses.size(); ++i) {
+    if (hypotheses[i].pnp.reprojection_rms_px <
+        hypotheses[best_rms_index].pnp.reprojection_rms_px) {
+      best_rms_index = i;
+    }
+  }
+  const double min_rms = hypotheses[best_rms_index].pnp.reprojection_rms_px;
+  std::vector<std::size_t> candidates;
+  for (std::size_t i = 0; i < hypotheses.size(); ++i) {
+    if (hypotheses[i].pnp.reprojection_rms_px <= min_rms + kYawAmbiguityRmsPx) {
+      candidates.push_back(i);
+    }
+  }
+
+  // 2) 跟踪中已知期望距离：大板假设会让 PnP 距离整体变化，明显不符的直接排除。
+  if (has_expected_range && candidates.size() > 1) {
+    const double tolerance = std::max(kRangeHintToleranceM, 0.15 * expected_range_m);
+    std::vector<std::size_t> range_consistent;
+    for (std::size_t index : candidates) {
+      if (std::abs(hypotheses[index].range_m - expected_range_m) <= tolerance) {
+        range_consistent.push_back(index);
+      }
+    }
+    if (!range_consistent.empty()) candidates = range_consistent;
+  }
+
+  // 3) 多帧一致性：在二义带里优先选与上一帧板方位角最接近的解。
+  std::size_t chosen = candidates.front();
+  for (std::size_t index : candidates) {
+    if (hypotheses[index].pnp.reprojection_rms_px <
+        hypotheses[chosen].pnp.reprojection_rms_px) {
+      chosen = index;
+    }
+  }
+  if (has_expected_yaw && candidates.size() > 1) {
+    double best_yaw_error = std::numeric_limits<double>::max();
+    std::size_t best_yaw_index = chosen;
+    for (std::size_t index : candidates) {
+      const double error = std::abs(wrapAngle(hypotheses[index].yaw - expected_yaw));
+      if (error < best_yaw_error) {
+        best_yaw_error = error;
+        best_yaw_index = index;
+      }
+    }
+    const double chosen_error = std::abs(wrapAngle(hypotheses[chosen].yaw - expected_yaw));
+    // 必须"明显更接近"才换解，避免在噪声上左右横跳
+    if (best_yaw_error + kYawHintMarginRad < chosen_error) chosen = best_yaw_index;
+  }
+
+  const Hypothesis& solution = hypotheses[chosen];
+  const ArmorSize size = armorSizeOf(solution.large);
   out = ArmorObservation{};
   out.armor = armor;
-  out.rvec = pnp.rvec;
-  out.tvec_camera = Eigen::Vector3d(pnp.tvec[0], pnp.tvec[1], pnp.tvec[2]);
-  out.reprojection_rms_px = pnp.reprojection_rms_px;
+  out.rvec = solution.pnp.rvec;
+  out.tvec_camera =
+      Eigen::Vector3d(solution.pnp.tvec[0], solution.pnp.tvec[1], solution.pnp.tvec[2]);
+  out.reprojection_rms_px = solution.pnp.reprojection_rms_px;
   out.threat_rank = threatRank(armor.class_id);
   out.half_w = size.draw_half_w;
   out.half_h = size.draw_half_h;
+  out.position_world = solution.position_world;
+  out.range_m = solution.range_m;
+  // 选定的假设再做一次 0.1° 细搜，得到最终板方位角。
+  const double fine_yaw =
+      refinePlateYaw(armor.corners, size.pnp_half_w, size.pnp_half_h, world_from_camera,
+                     solution.tvec_camera, solution.yaw, calibration, 70.0, 2.0, 1.0);
+  out.plate_yaw = fine_yaw;
+  const Eigen::Vector3d normal_camera =
+      world_from_camera.transpose() * Eigen::Vector3d(std::cos(fine_yaw), std::sin(fine_yaw), 0.0);
+  out.facing = normal_camera.dot(-solution.tvec_camera.normalized());
 
-  // 相机系 -> 云台系 -> IMU 稳定系（讲义"*坐标系变换（外参）"）
-  const Eigen::Vector3d p_gimbal = extrinsic.cameraToGimbal(out.tvec_camera);
-  out.position_world = world_from_gimbal * p_gimbal;  // imu_q：云台系 -> IMU 稳定系
-  out.range_m = p_gimbal.norm();
-
-  // 坐标限幅：PnP 病态解/误检可能解出非物理的坐标，必须在进入 EKF 之前丢掉。
-  // 检查解算结果与换算后的世界坐标是否都是有限值，并且距离不超过物理极限。
-  const bool finite_ok = out.tvec_camera.allFinite() && out.position_world.allFinite() &&
-                         out.rvec[0] == out.rvec[0] && out.rvec[1] == out.rvec[1] &&
-                         out.rvec[2] == out.rvec[2];
-  if (!finite_ok || !(out.range_m <= kMaxObservationRangeM) ||
-      !(out.position_world.norm() <= kMaxObservationRangeM)) {
-    if (debugEnabled()) {
-      std::fprintf(stderr, "[dbg]   reject-range cls=%d finite=%d range=%.2f wnorm=%.2f\n",
-                   armor.class_id, static_cast<int>(finite_ok), out.range_m,
-                   out.position_world.norm());
+  if (debugEnabled() && hypotheses.size() > 1) {
+    std::fprintf(stderr,
+                 "[dbg]   pnp-ambig cls=%d n=%zu chosen=%zu large=%d rms=%.2f rng=%.2f yaw=%+.2f",
+                 armor.class_id, hypotheses.size(), chosen, static_cast<int>(solution.large),
+                 solution.pnp.reprojection_rms_px, solution.range_m, solution.yaw);
+    for (std::size_t i = 0; i < hypotheses.size(); ++i) {
+      std::fprintf(stderr, " [%zu:%s rms=%.2f rng=%.2f yaw=%+.2f]", i,
+                   hypotheses[i].large ? "L" : "S", hypotheses[i].pnp.reprojection_rms_px,
+                   hypotheses[i].range_m, hypotheses[i].yaw);
     }
-    return false;
+    std::fprintf(stderr, "\n");
+  }
+  return true;
+}
+
+// ===========================================================================
+//                          时间平滑（PnP 结果预滤波）
+// ===========================================================================
+
+// 量测标准差：距离越远、重投影越差、板越侧，PnP 越不可信。
+// 实车 EKF 的 R 里同样对角度和距离做了自适应：侧对相机的板可见面积小，
+// 角点/距离误差会被放大。这里按"板法线与视线夹角的余弦"线性放大 sigma。
+double measurementSigma(const ArmorObservation& obs) {
+  double s = 0.012 + 0.003 * obs.range_m + 0.003 * std::min(obs.reprojection_rms_px, 8.0);
+  s *= 1.0 + 0.5 * std::clamp(1.0 - obs.facing, 0.0, 1.0);
+  return std::clamp(s, 0.010, 0.10);
+}
+
+// 整车模型对单块板位置的信任度更低：PnP 在斜视角/部分可见时会有 10% 量级
+// 的距离误差，如果 EKF 过于相信单帧量测，中心/半径会被离群值带跑。
+double spinMeasurementSigma(const ArmorObservation& obs) {
+  double s = 0.030 + 0.005 * obs.range_m + 0.005 * std::min(obs.reprojection_rms_px, 8.0);
+  s *= 1.0 + 0.5 * std::clamp(1.0 - obs.facing, 0.0, 1.0);
+  return std::clamp(s, 0.030, 0.15);
+}
+
+// 预测-残差平滑（无滞后）。返回平滑后的世界系板心与板方位角。
+// 纯因果 EMA 的等效滞后约 -dt/ln(1-alpha)（本系统约 50~100 ms），对运动靶是直接的
+// 瞄准误差。这里先用 EKF 的速度把上一帧平滑值预测到本帧，再只对残差做指数平滑：
+// 稳态下预测项抵消目标运动，平滑只压高频噪声，不再把整条轨迹拖后。
+// EKF 仍然是主滤波器；换板/量测跳变（残差过大）时直接重置。
+struct SmoothedMeasurement {
+  Eigen::Vector3d position_world;
+  double yaw = 0.0;
+};
+
+SmoothedMeasurement smoothMeasurement(PnpSmoother& smoother, const ArmorObservation& obs,
+                                      double omega, const Eigen::Vector3d& predicted_velocity,
+                                      TimePoint timestamp) {
+  double alpha = kSmootherAlphaMax - 0.030 * obs.range_m -
+                 0.020 * std::min(obs.reprojection_rms_px, 6.0);
+  alpha = std::clamp(alpha, kSmootherAlphaMin, kSmootherAlphaMax);
+  // 目标旋转快时减小平滑（提高 alpha），否则圆周运动会被拉成"慢半拍"。
+  alpha = std::min(0.85, alpha + 0.10 * std::abs(omega));
+
+  if (!smoother.has) {
+    smoother.resetTo(obs.position_world, obs.plate_yaw, timestamp);
+  } else {
+    const double dt =
+        std::chrono::duration<double>(timestamp - smoother.last_time).count();
+    const bool predictable = dt > 0.0 && dt <= kMaxDtSec;
+    const Eigen::Vector3d predicted =
+        predictable ? smoother.position + predicted_velocity * dt : smoother.position;
+    const double yaw_predicted =
+        predictable ? wrapAngle(smoother.yaw + omega * dt) : smoother.yaw;
+
+    if ((obs.position_world - predicted).norm() > kSmootherResetJumpM) {
+      smoother.resetTo(obs.position_world, obs.plate_yaw, timestamp);
+    } else {
+      smoother.position = predicted + alpha * (obs.position_world - predicted);
+      // yaw 单帧跳变过大时不跟随：近正对时 IPPE 两个解可能换来换去，
+      // 位置仍然是可用的，只是方位角这一帧不可信（换板的 90° 跳变同样被挡掉）。
+      const double yaw_step = wrapAngle(obs.plate_yaw - yaw_predicted);
+      if (std::abs(yaw_step) <= kSmootherMaxYawStep) {
+        smoother.yaw = wrapAngle(yaw_predicted + alpha * yaw_step);
+      } else {
+        smoother.yaw = yaw_predicted;
+      }
+      smoother.last_time = timestamp;
+    }
+  }
+  return SmoothedMeasurement{smoother.position, smoother.yaw};
+}
+
+// ===========================================================================
+//                          关联 / 模式切换
+// ===========================================================================
+
+// 编号多数投票：类型一致性平滑。返回 -1 表示还没有形成稳定多数。
+//
+// 不再用"编号不同就拒绝"的硬锁：仿真里运动模糊经常把 2 号读成 1/3 号，
+// 硬锁会把同一块板的观测全部挡掉，跟踪在 TRACKING/TEMP_LOST 之间反复横跳。
+// 关联以空间门限为准，编号只用于"同编号优先"的软偏好；最终编号由滑窗投票给出，
+// 某一帧的分类抖动不会改变锁定类型。
+int majorityClass(const std::deque<int>& history) {
+  std::array<int, 8> counts{};
+  for (int id : history) {
+    if (id >= 1 && id <= 7) ++counts[static_cast<std::size_t>(id)];
+  }
+  int best = 0;
+  for (int id = 1; id <= 7; ++id) {
+    if (counts[static_cast<std::size_t>(id)] > counts[static_cast<std::size_t>(best)]) best = id;
+  }
+  if (best == 0 || counts[static_cast<std::size_t>(best)] < kClassVoteMin) return -1;
+  // 要求明显多数（第二多不超过一半），避免刚开始锁定时被偶发分类带偏。
+  int second = 0;
+  for (int id = 1; id <= 7; ++id) {
+    if (id != best) second = std::max(second, counts[static_cast<std::size_t>(id)]);
+  }
+  if (counts[static_cast<std::size_t>(best)] < 2 * second) return -1;
+  return best;
+}
+
+// 记录一帧成功使用的编号；多数票稳定后才更新锁定编号。
+void pushClassVote(TrackingState& state, int class_id) {
+  if (class_id < 1 || class_id > 7) return;
+  state.class_history.push_back(class_id);
+  while (state.class_history.size() > kClassVoteWindow) state.class_history.pop_front();
+  const int voted = majorityClass(state.class_history);
+  if (voted >= 0 && voted != state.locked_class_id) {
+    if (debugEnabled()) {
+      std::fprintf(stderr, "[dbg]   class vote %d -> %d\n", state.locked_class_id, voted);
+    }
+    state.locked_class_id = voted;
+  }
+}
+
+// 未锁定时按"威胁优先、其次距离"挑第一块板。
+const ArmorObservation* chooseInitialCandidate(const std::vector<ArmorObservation>& candidates) {
+  const ArmorObservation* best = nullptr;
+  double best_score = std::numeric_limits<double>::max();
+  for (const ArmorObservation& candidate : candidates) {
+    const double score = candidate.range_m + 1.0 * candidate.threat_rank;
+    if (score < best_score) {
+      best_score = score;
+      best = &candidate;
+    }
+  }
+  return best;
+}
+
+// 平移模式：找与滤波预测位置最近、且在门限内的候选。
+// 空间门限是第一位的；编号只用来在几块候选差不多近时优先选同编号（软偏好），
+// 避免某几帧数字读错就把整块板丢掉。
+const ArmorObservation* associatePlate(const TrackingState& state,
+                                       const std::vector<ArmorObservation>& candidates,
+                                       const Eigen::Vector3d& camera_world) {
+  const double gate = (state.phase == TrackPhase::kTracking) ? kTrackingGateM : kDetectingGateM;
+  const Eigen::Vector3d predicted = state.plate.position();
+  const double predicted_range = (predicted - camera_world).norm();
+  const bool locked_known = state.locked_class_id >= 1 && state.locked_class_id <= 7;
+
+  const ArmorObservation* best_same_class = nullptr;
+  double best_same_class_distance = std::numeric_limits<double>::max();
+  const ArmorObservation* best_any = nullptr;
+  double best_any_distance = std::numeric_limits<double>::max();
+  for (const ArmorObservation& candidate : candidates) {
+    if (std::abs(candidate.range_m - predicted_range) > kTranslationRangeGateM) continue;
+    const double d = (candidate.position_world - predicted).norm();
+    if (d > gate) continue;
+    if (d < best_any_distance) {
+      best_any_distance = d;
+      best_any = &candidate;
+    }
+    if (locked_known && candidate.armor.class_id == state.locked_class_id &&
+        d < best_same_class_distance) {
+      best_same_class_distance = d;
+      best_same_class = &candidate;
+    }
+  }
+  // 同编号优先，但只有在距离不明显更差时才采用（1.5 倍以内），否则相信空间位置。
+  if (best_same_class != nullptr &&
+      best_same_class_distance <= 1.5 * best_any_distance + 1e-6) {
+    return best_same_class;
+  }
+  return best_any;
+}
+
+// 旋转模式：为候选板在 k=0..3 里挑预测位置最近的一格。
+// 位置是主关联量；板正对相机时方位角也可靠，此时给 yaw 更大的权重，
+// 避免模型位置稍有偏差就把候选关联到相差 90° 的错误槽位。
+int chooseSpinSlot(const SpinEkf& spin, const ArmorObservation& obs, bool yaw_reliable) {
+  const double yaw_weight = yaw_reliable ? 0.12 : 0.03;
+  int best_slot = 0;
+  double best_score = std::numeric_limits<double>::max();
+  for (int slot = 0; slot < 4; ++slot) {
+    const double distance = (obs.position_world - spin.platePosition(slot)).norm();
+    const double yaw_error = std::abs(wrapAngle(obs.plate_yaw - spin.plateAngle(slot)));
+    const double score = distance + yaw_weight * std::min(yaw_error, 1.5);
+    if (score < best_score) {
+      best_score = score;
+      best_slot = slot;
+    }
+  }
+  return best_slot;
+}
+
+// 进入旋转模式：用当前观测板锚定 theta（该板记为 slot 0），
+// 半径先验 0.21 m；车体平移速度从零开始，由后续多帧板位估计。
+void enterSpin(TrackingState& state, const ArmorObservation& obs, TimePoint timestamp) {
+  const double theta = obs.plate_yaw;
+  const double r = kArmorRadiusM;
+  const double omega = state.omega_obs;
+
+  // 车体平移速度：不用"板心速度 - 切向速度"来反解。旋转方向在刚进入 spin 时
+  // 还不确定（换板方向可能估计错），切向分量一旦减错就会得到 0.5~0.8 m/s 的
+  // 虚假平移速度；这个速度在检测间隙里会把旋转中心带跑。旋转靶训练的是原地
+  // 旋转，先置零并给较大的速度不确定度，让 EKF 从多帧板位自行估计平移。
+  const Eigen::Vector3d vehicle_velocity = Eigen::Vector3d::Zero();
+  const Eigen::Vector3d center =
+      obs.position_world - r * SpinEkf::unit(theta);
+  state.spin.reset(center, vehicle_velocity, r, theta, omega);
+  state.model = TrackModel::kSpin;
+  state.spin_still_frames = 0;
+  state.spin_frames = 0;
+  state.spin_primary_slot = 0;
+  state.spin_primary_lost_frames = 0;
+  state.spin_primary_last_seen = timestamp;
+  state.has_spin_primary_switch = false;
+  state.last_switch_time = timestamp;
+  state.has_last_switch_time = true;
+  state.spin_primary_position = Eigen::Vector3d::Zero();
+  state.has_spin_last_primary_yaw = false;
+  state.spin_yaw_rate_ema = 0.0;
+  state.spin_yaw_samples = 0;
+  state.aim_slot = 0;
+  state.aim_center = false;
+  for (PnpSmoother& filter : state.observation_filters) filter.reset();
+  if (debugEnabled()) {
+    std::fprintf(stderr,
+                 "[dbg]   ENTER SPIN theta=%+.2f omega=%+.2f center=(%.2f %.2f %.2f) r=%.2f "
+                 "v_xy=%.2f\n",
+                 theta, omega, center.x(), center.y(), center.z(), r,
+                 vehicle_velocity.head<2>().norm());
+  }
+}
+
+// 转停后退出旋转模式：把当前选中的板换算成板心模型的状态。
+void exitSpinToPlate(TrackingState& state, int slot) {
+  const int clamped_slot = std::max(0, std::min(3, slot));
+  const double angle = state.spin.plateAngle(clamped_slot);
+  const Eigen::Vector3d position = state.spin.platePosition(clamped_slot);
+  const Eigen::Vector3d velocity = state.spin.plateVelocity(clamped_slot);
+  state.plate.reset(position, velocity);
+  state.plate_yaw = angle;
+  state.omega_obs = state.spin.omega();
+  state.model = TrackModel::kTranslation;
+  state.spin_still_frames = 0;
+  for (PnpSmoother& filter : state.observation_filters) filter.reset();
+  state.observation_filters[0].resetTo(position, angle);
+  if (debugEnabled()) {
+    std::fprintf(stderr, "[dbg]   EXIT SPIN -> plate model slot=%d omega=%+.2f v_xy=%.2f\n",
+                 clamped_slot, state.omega_obs, velocity.head<2>().norm());
+  }
+}
+
+// 选板策略：在命中时刻（用 250 ms 预测时域近似）预测四块板的位置与朝向，
+// 选板外法线与"板心->相机"视线夹角最小（最正对己方）的一块。
+// 角速度过大、或者没有任何板能在命中时刻正对己方时，aim_center=true（瞄准中心等待）。
+void updateAimSelection(TrackingState& state, const Eigen::Vector3d& camera_world) {
+  if (state.model != TrackModel::kSpin || !state.spin.initialized) {
+    state.aim_center = false;
+    state.aim_facing = 0.0;
+    return;
   }
 
-  // 由板位姿求这块板外法线在世界系中的方位角 psi（即 EKF 的偏航状态）。
-  // 板中心 = 车体中心 + Rz(psi) * (r, 0, 0)，所以 psi = 方位角，lever 恒为 (r, 0, 0)。
-  // 相机在世界系中的位置为 -R_wc * t_c2g（t_c2g 是相机光心在云台系的平移）。
-  const Eigen::Vector3d camera_world = -world_from_camera * extrinsic.t;
-  double normal_angle = 0.0;
-  if (!armorNormalAngle(out.rvec, world_from_camera, out.position_world, camera_world,
-                        normal_angle)) {
-    return false;
+  const double horizon = kPredictionHorizonSec;
+  const double theta_hit = state.spin.theta() + state.spin.omega() * horizon;
+  const Eigen::Vector3d center_hit = state.spin.center() + state.spin.velocity() * horizon;
+  const double radius = state.spin.radius();
+
+  std::array<double, 4> facing{};
+  int best_slot = 0;
+  for (int slot = 0; slot < 4; ++slot) {
+    const double angle = SpinEkf::plateAngle(theta_hit, slot);
+    const Eigen::Vector3d normal = SpinEkf::unit(angle);
+    const Eigen::Vector3d position = center_hit + radius * normal;
+    const Eigen::Vector3d to_camera = camera_world - position;
+    const double distance = to_camera.norm();
+    facing[static_cast<std::size_t>(slot)] =
+        distance > 1e-6 ? normal.dot(to_camera / distance) : -1.0;
+    if (facing[static_cast<std::size_t>(slot)] >
+        facing[static_cast<std::size_t>(best_slot)]) {
+      best_slot = slot;
+    }
   }
-  out.plate_yaw = normal_angle;
-  return true;
+
+  // 换板滞回：当前板只要不差太多就保持，避免两块板分数接近时画面来回跳。
+  const int previous =
+      (state.aim_slot >= 0 && state.aim_slot < 4) ? state.aim_slot : best_slot;
+  if (previous != best_slot &&
+      facing[static_cast<std::size_t>(previous)] + kAimSwitchMargin >=
+          facing[static_cast<std::size_t>(best_slot)]) {
+    best_slot = previous;
+  }
+  state.aim_slot = best_slot;
+  state.aim_facing = facing[static_cast<std::size_t>(best_slot)];
+
+  // 旋转过快：板在命中时刻可能已经转走，瞄准中心等待下一块板转入。
+  // 或者最好的板仍偏离视线 60° 以上，也认为无法正面命中。
+  state.aim_center = std::abs(state.spin.omega()) > kAimCenterOmega ||
+                     state.aim_facing < kAimMinFacingDot;
+
+  for (int slot = 0; slot < 4; ++slot) {
+    state.spin_plate_facing[static_cast<std::size_t>(slot)] =
+        facing[static_cast<std::size_t>(slot)];
+  }
+  state.spin_plate_count = 4;
+}
+
+// 重置锁定：清空滤波器、编号、平滑器和预测队列。
+void resetLock(TrackingState& state) {
+  state.phase = TrackPhase::kLost;
+  state.detect_streak = 0;
+  state.hit_window.clear();
+  state.locked_class_id = -1;
+  state.plate = PlateEkf{};
+  state.spin = SpinEkf{};
+  state.model = TrackModel::kTranslation;
+  state.armor_large = false;
+  state.has_last_switch_time = false;
+  state.has_pending_switch = false;
+  state.has_last_confirmed_switch = false;
+  state.plate_yaw = 0.0;
+  state.omega_obs = 0.0;
+  state.spin_still_frames = 0;
+  state.spin_frames = 0;
+  state.spin_primary_slot = 0;
+  state.spin_primary_lost_frames = 0;
+  state.spin_primary_last_seen = TimePoint{};
+  state.has_spin_primary_switch = false;
+  state.spin_primary_position = Eigen::Vector3d::Zero();
+  state.has_spin_last_primary_yaw = false;
+  state.spin_yaw_rate_ema = 0.0;
+  state.spin_yaw_samples = 0;
+  for (PnpSmoother& filter : state.observation_filters) filter.reset();
+  state.aim_slot = 0;
+  state.aim_center = false;
+  state.aim_facing = 0.0;
+  state.last_observed_slot = -1;
+  state.class_history.clear();
+  state.lost_watchdog_frames = 0;
+  state.locked_lost_frames = 0;
+  state.predictions.clear();
+  state.pending_prediction_errors.clear();
+  state.prediction_error_history.clear();
+  state.has_last_observation = false;
+  state.has_estimated_box = false;
+  state.has_predicted_box = false;
+  state.prediction_valid = false;
+  state.has_vehicle_center_px = false;
+  state.vehicle_center_px = cv::Point2f(0.f, 0.f);
+  state.spin_plate_count = 0;
+}
+
+// 大小板假设切换时的轻量重置：PnP 距离会整体变化，旧的滤波状态不能再用；
+// 但编号投票结果要保留，否则又会退回默认的小板假设，形成来回切换。
+void resetFiltersKeepType(TrackingState& state) {
+  const int locked_class_id = state.locked_class_id;
+  const std::deque<int> class_history = state.class_history;
+  const bool armor_large = state.armor_large;
+  resetLock(state);
+  state.locked_class_id = locked_class_id;
+  state.class_history = class_history;
+  state.armor_large = armor_large;
 }
 
 // ===========================================================================
 //                            投影 / 框绘制
 // ===========================================================================
 
-// 给定板位姿（相机系）把板的 4 个角点投影到图像上。
 std::array<cv::Point2f, 4> projectPlate(const cv::Vec3d& rvec, const Eigen::Vector3d& t_camera,
                                         double half_w, double half_h,
                                         const CameraCalibration& calibration) {
@@ -627,18 +1189,8 @@ std::array<cv::Point2f, 4> projectPlate(const cv::Vec3d& rvec, const Eigen::Vect
   return corners;
 }
 
-// 把角度归一到 [-pi, pi]
-double wrapAngle(double a) {
-  a = std::fmod(a + kPi, 2.0 * kPi);
-  if (a < 0.0) a += 2.0 * kPi;
-  return a - kPi;
-}
-
 void drawQuad(cv::Mat& image, const std::array<cv::Point2f, 4>& corners, const cv::Scalar& color,
               const char* label) {
-  // OpenCV 画线的笔画以折线为中心向两侧各展开 thickness/2 像素，
-  // 直接画在真实边沿上会让视觉尺寸比真实板大一圈（厚度 2 时每边多 1 px）。
-  // 这里把四个角沿"指向四边形中心"的方向内缩 kQuadInsetPx，让笔画外沿恰好压住真实边沿。
   cv::Point2f center(0.f, 0.f);
   for (const cv::Point2f& p : corners) center += p;
   center *= 0.25f;
@@ -649,7 +1201,7 @@ void drawQuad(cv::Mat& image, const std::array<cv::Point2f, 4>& corners, const c
     const float len = std::sqrt(dir.x * dir.x + dir.y * dir.y);
     if (len > 1e-3f) dir *= (std::max(len - kQuadInsetPx, 0.f) / len);
     cv::Point2f p = center + dir;
-    pts[i] = cv::Point(cvRound(p.x), cvRound(p.y));
+    pts[i] = cv::Point(static_cast<int>(std::lround(p.x)), static_cast<int>(std::lround(p.y)));
   }
   for (int i = 0; i < 4; ++i) cv::line(image, pts[i], pts[(i + 1) % 4], color, kLineThickness);
   if (label != nullptr) {
@@ -675,39 +1227,8 @@ const char* phaseName(TrackPhase phase) {
   return "?";
 }
 
-// 重置锁定：清空滤波器、编号和预测队列。
-void resetLock(TrackingState& state) {
-  state.phase = TrackPhase::kLost;
-  state.detect_streak = 0;
-  state.hit_window.clear();
-  state.locked_class_id = -1;
-  state.ekf = TargetEkf{};
-  state.vehicle_center_model = false;
-  state.vehicle_model_hold_frames = 0;
-  state.omega_obs = 0.0;
-  state.lost_watchdog_frames = 0;
-  state.locked_lost_frames = 0;
-  state.predictions.clear();
-  state.pending_prediction_errors.clear();
-  state.has_estimated_box = false;
-  state.has_predicted_box = false;
-}
-
-// 同一辆车 4 块装甲板的编号相同（仿真/实车都是如此），因此锁定时优先要求编号一致；
-// 编号读不到（-1）时放宽。
-bool classCompatible(int locked_class_id, int candidate_class_id) {
-  // 模型类别索引偶尔会给出训练集之外的分数（例如 12），这类编号不可信，
-  // 一律当作"未知"，避免因为一次误分类而永久拒绝正确的板子。
-  const auto known = [](int id) { return id >= 1 && id <= 7; };
-  // ---- 目标硬锁（ID Lock）----
-  // 已经锁定了某个编号（>=1）时，只接受同一编号的候选：
-  // 即使神经网络在同一帧里看到别的编号且置信度更高，也直接丢弃，绝不进入 EKF。
-  // 锁定编号未知（-1，检测器没读出编号）时无法做硬锁，退回"空间关联"。
-  if (known(locked_class_id)) {
-    if (!known(candidate_class_id)) return false;  // 锁定期内编号未知的候选一律不收
-    return locked_class_id == candidate_class_id;
-  }
-  return true;
+const char* modelName(TrackModel model) {
+  return model == TrackModel::kSpin ? "spin" : "translate";
 }
 
 }  // namespace
@@ -715,22 +1236,6 @@ bool classCompatible(int locked_class_id, int candidate_class_id) {
 // ===========================================================================
 //                              主流程
 // ===========================================================================
-// 输入格式：
-//   armors     : const std::vector<Armor>&，第三讲输出的本帧装甲板观测。
-//   timestamp  : TimePoint，本帧图像时刻；只能与其他 TimePoint 求时间差。
-//   imu_q      : const Eigen::Quaterniond&，图像时刻的归一化姿态四元数。
-//   calibration: const CameraCalibration&：
-//                matrix=3x3 CV_64F 相机内参；distortion=1x5 CV_64F 畸变；
-//                camera_to_gimbal=相机到云台的 3x3 旋转矩阵；
-//                camera_to_gimbal_translation=相机到云台平移，单位 m。
-//   state      : TrackingState&，仅本讲使用的跨帧状态；函数需要原地更新。
-//               main 会在调用前把本帧 /tf 真值写进 state.ground_truth（只用于误差展示）。
-// 输出格式：
-//   std::optional<Target>。有目标时：
-//   - position : IMU 稳定参考系中、相对云台原点的目标向量，单位 m；
-//   - velocity : 同一参考坐标系中的目标速度，单位 m/s。
-//   本课程统一使用 x 向前、y 向左、z 向上的右手坐标系。
-//   无有效观测、PnP 失败或跟踪未建立时返回 std::nullopt。
 std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePoint timestamp,
                                         const Eigen::Quaterniond& imu_q,
                                         const CameraCalibration& calibration,
@@ -739,12 +1244,10 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
 
   const TrackPhase phase_before = state.phase;
   const CameraExtrinsic extrinsic = CameraExtrinsic::fromCalibration(calibration);
-  // 世界系（IMU 稳定系）<- 相机光学系 的旋转：先相机->云台，再云台姿态->世界
   const Eigen::Matrix3d world_from_gimbal = imu_q.toRotationMatrix();
   const Eigen::Matrix3d world_from_camera = world_from_gimbal * extrinsic.R;
-  // 相机系下的观测函数 h(x) = A * p_world + b（EKF 的雅可比来源）
-  const Eigen::Matrix3d A = world_from_camera.transpose();
-  const Eigen::Vector3d b = -extrinsic.R.transpose() * extrinsic.t;
+  // 相机光心在世界系的位置（云台原点是世界原点）
+  const Eigen::Vector3d camera_world = world_from_gimbal * extrinsic.t;
 
   // ---------------- 0. 时间步长 ----------------
   double dt = 0.0;
@@ -755,15 +1258,36 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
   state.last_frame_time = timestamp;
   state.has_frame_time = true;
   if (dt_abnormal) {
-    // 时间戳跳变或长时间停帧：滤波器状态已经不可信，重新开始锁定。
     resetLock(state);
     dt = 0.0;
   }
 
-  // ---------------- 1. 筛选 + PnP ----------------
-  // 讲义顺序：先筛选，再把筛出来的那块板拿去 PnP。
-  // 这里把候选全部解算出来（一帧最多几个检测框），解算后再做几何校验，
-  // 校验不过的直接丢弃——这就是防误检的第一道关。
+  // ---------------- 1. 类型一致性 + 筛选 + PnP ----------------
+  // 板尺寸由稳定编号投票决定（训练场全部是小板）；假设变化时重置滤波器。
+  const bool want_large = armorIsLarge(state.locked_class_id);
+  if (want_large != state.armor_large) {
+    if (state.plate.initialized || state.spin.initialized) {
+      resetFiltersKeepType(state);
+    }
+    state.armor_large = want_large;
+  }
+  const bool allow_large = state.armor_large;
+
+  // PnP 解的多帧一致性提示：跟踪中已知期望距离与上一帧板方位角。
+  // 距离可排除大小板假设错误；方位角可在近正对的 yaw 二义解之间选正确解。
+  double expected_range_m = 0.0;
+  double expected_yaw = 0.0;
+  bool has_expected_range = false;
+  bool has_expected_yaw = state.has_last_observation;
+  expected_yaw = state.last_plate_yaw;
+  if (state.model == TrackModel::kSpin && state.spin.initialized) {
+    expected_range_m = (state.spin.center() - camera_world).norm();
+    has_expected_range = true;
+  } else if (state.plate.initialized) {
+    expected_range_m = (state.plate.position() - camera_world).norm();
+    has_expected_range = true;
+  }
+
   const TruthFrame truth = buildTruthFrame(state.ground_truth);
   std::vector<ArmorObservation> candidates;
   candidates.reserve(armors.size());
@@ -779,255 +1303,518 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
     }
     ArmorObservation observation;
     if (!buildObservation(armor, calibration, extrinsic, world_from_camera, world_from_gimbal,
-                          observation)) {
+                          camera_world, allow_large, expected_range_m, has_expected_range,
+                          expected_yaw, has_expected_yaw, observation)) {
       continue;
     }
     candidates.push_back(std::move(observation));
   }
 
   if (debugEnabled()) {
-    std::fprintf(stderr, "[dbg] armors=%zu cands=%zu truth=%d dt=%.1fms", armors.size(),
-                 candidates.size(), static_cast<int>(truth.valid), dt * 1000.0);
+    std::fprintf(stderr, "[dbg] armors=%zu cands=%zu model=%s phase=%s dt=%.1fms", armors.size(),
+                 candidates.size(), modelName(state.model), phaseName(state.phase), dt * 1000.0);
     for (const ArmorObservation& c : candidates) {
-      std::fprintf(stderr, " [cls=%d big=%d w=%.3f rng=%.2f tc=(%.2f %.2f %.2f) reproj=%.2f]",
+      std::fprintf(stderr, " [cls=%d big=%d w=%.3f rng=%.2f tc=(%.2f %.2f %.2f) yaw=%+.2f rp=%.2f]",
                    c.armor.class_id, static_cast<int>(c.armor.large_armor), 2.0 * c.half_w,
                    c.range_m, c.tvec_camera.x(), c.tvec_camera.y(), c.tvec_camera.z(),
-                   c.reprojection_rms_px);
+                   c.plate_yaw, c.reprojection_rms_px);
     }
     std::fprintf(stderr, "\n");
   }
 
   // ---------------- 2. 时间更新 ----------------
-  const bool filter_was_initialized = state.ekf.initialized;  // 重置后为 false
-  if (filter_was_initialized) state.ekf.predict(dt, kProcessAccelVar, kYawAccelVar);
-  // 时间更新后立刻做健康检查 + 速度钳制：
-  // 发散（NaN/Inf 或位置/速度超出物理极限）时，滤波器状态已经不可信，
-  // 直接 resetLock 回到 LOST，让状态机从下一帧的观测重新开始锁定；
-  // 否则本帧不再做任何关联/更新（下面 filter_was_initialized 会失效，走"无观测"分支）。
-  const bool ekf_healthy = !filter_was_initialized || filterHealthy(state.ekf);
-  if (filter_was_initialized && !ekf_healthy) {
-    std::fprintf(stderr, "[lesson04] EKF diverged (pos=%.2f vel=%.2f) -> resetLock\n",
-                 state.ekf.x.head<3>().norm(), state.ekf.x.segment<3>(3).norm());
-    resetLock(state);
-  } else if (filter_was_initialized) {
-    clampVelocity(state.ekf);
+  const bool filter_was_initialized =
+      (state.model == TrackModel::kSpin) ? state.spin.initialized : state.plate.initialized;
+  if (filter_was_initialized) {
+    if (state.model == TrackModel::kSpin) {
+      state.spin.predict(dt, kSpinAccelVar, kSpinRadiusProcessVar, kSpinYawAccelVar);
+    } else {
+      state.plate.predict(dt, kProcessAccelVar);
+    }
+    const bool healthy =
+        (state.model == TrackModel::kSpin) ? spinHealthy(state.spin) : plateHealthy(state.plate);
+    if (!healthy) {
+      std::fprintf(stderr, "[lesson04] EKF diverged -> resetLock\n");
+      resetLock(state);
+    } else if (state.model == TrackModel::kSpin) {
+      clampSpinVelocity(state.spin);
+    } else {
+      clampPlateVelocity(state.plate);
+    }
   }
 
   // LOST 状态下不信任任何残留的滤波器状态：强制清空。
-  // 这是"永远卡在 LOST 出不来"的最终兜底——只要神经网络再看到目标，
-  // 下一段代码就会用这一帧的观测重新初始化 EKF 并进入 DETECTING。
-  if (state.phase == TrackPhase::kLost && state.ekf.initialized) {
+  if (state.phase == TrackPhase::kLost && (state.plate.initialized || state.spin.initialized)) {
     resetLock(state);
   }
 
-  // 当前状态：车体中心 c、偏航角 psi、角速度 omega
-  Eigen::Vector3d center_world = Eigen::Vector3d::Zero();
-  if (state.ekf.initialized) center_world = state.ekf.x.head<3>();
-  const double yaw_now = state.ekf.initialized ? state.ekf.x(6) : 0.0;
-  const double omega_now = state.ekf.initialized ? state.ekf.x(7) : 0.0;
-
-  // 由"车体中心 + 偏航角"反推板中心：p_armor = c + Rz(psi) * (r, 0, 0)
-  const Eigen::Vector3d lever_body(kArmorRadiusM, 0.0, 0.0);
-  const auto armorWorldAt = [&lever_body](const Eigen::Vector3d& center, double yaw) {
-    return TargetEkf::armorPosition(center, yaw, lever_body);
-  };
-
-  // ---------------- 3. 选板 / 关联 ----------------
-  // 已锁定：优先找与 EKF 预测位置最近、且编号一致的候选（时间一致性 + 空间一致性）。
-  // 关联量在"相机系"下比较，且允许板方位角相差 90°（换板），因为目标旋转时
-  // 看到的那块板可能变化：候选的方位角 psi_i 必须与预测方位角同余（模 90°），
-  // 否则认为不是同一辆车。
-  // 未锁定：按"威胁优先、其次距离"给候选打分。
+  // ---------------- 3. 关联 / 模式切换 / 更新 ----------------
   const ArmorObservation* selected = nullptr;
-  // 注意用"当前"是否已初始化来判断：上面的健康检查可能已经把发散的滤波器重置掉，
-  // 此时必须走"未锁定"分支重新挑板，否则会拿着空状态做关联永远选不出目标。
-  if (state.ekf.initialized) {
-    // 预测的"当前偏航"可能已经落到另一块板上：取与 psi 同余的 90° 网格点，
-    // 用它来预测候选板中心的位置。
-    // 板中心模式下 c 本身就是被跟踪板的中心，不需要再叠加 lever（否则会引入
-    // 0.21 m 的横向拉扯，这正是"平移时 EKF 框偏移到车体一侧"的来源）。
-    const auto predictedCameraForCandidate = [&](const ArmorObservation& candidate) {
-      Eigen::Vector3d p_world = center_world;
-      if (state.vehicle_center_model) {
-        const double quarter = kPi / 2.0;
-        const double psi_pred = state.ekf.x(6);
-        const double k = std::round((candidate.plate_yaw - psi_pred) / quarter);
-        const double aligned_yaw = psi_pred + k * quarter;
-        p_world = armorWorldAt(center_world, aligned_yaw);
-      }
-      const Eigen::Vector3d p_gimbal = imu_q.inverse() * p_world;
-      return extrinsic.gimbalToCamera(p_gimbal);
-    };
-    const double gate =
-        (state.phase == TrackPhase::kTracking) ? kTrackingGateM : kDetectingGateM;
-    double best = std::numeric_limits<double>::max();
-    for (const ArmorObservation& candidate : candidates) {
-      if (!classCompatible(state.locked_class_id, candidate.armor.class_id)) continue;
-      const double d = (candidate.tvec_camera - predictedCameraForCandidate(candidate)).norm();
-      if (d < best && d <= gate) {
-        best = d;
-        selected = &candidate;
-      }
+  int selected_slot = -1;
+  bool measurement_used = false;
+  bool board_switch = false;
+  double used_yaw = 0.0;
+
+  // 3a. 尚未初始化：用一帧观测建立平移模型
+  if (!state.plate.initialized && !state.spin.initialized) {
+    selected = chooseInitialCandidate(candidates);
+    if (selected != nullptr) {
+      state.model = TrackModel::kTranslation;
+      state.plate.reset(selected->position_world, Eigen::Vector3d::Zero());
+      state.plate_yaw = selected->plate_yaw;
+      state.omega_obs = 0.0;
+      state.observation_filters[0].resetTo(selected->position_world, selected->plate_yaw);
+      measurement_used = true;
+      used_yaw = selected->plate_yaw;
     }
-  } else {
-    double best_score = std::numeric_limits<double>::max();
-    for (const ArmorObservation& candidate : candidates) {
-      // 1 m 的威胁等级差值：离得稍远但威胁更大的目标仍会被优先选中
-      const double score = candidate.range_m + 1.0 * candidate.threat_rank;
-      if (score < best_score) {
-        best_score = score;
-        selected = &candidate;
+  }
+
+  // 3b. 平移模型：单板关联 + 换板/旋转检测
+  if (!measurement_used && state.model == TrackModel::kTranslation && state.plate.initialized) {
+    const ArmorObservation* candidate = associatePlate(state, candidates, camera_world);
+    if (candidate != nullptr) {
+      // ---- 角速度估计：用"距上一次成功观测"的时间，而不是上一帧的时间 ----
+      // 检测会隔帧丢失，用帧间隔会把角速度估大；用观测间隔才能跨丢帧保持正确。
+      double dt_obs = dt;
+      if (state.has_last_observation) {
+        dt_obs = std::chrono::duration<double>(timestamp - state.last_seen_time).count();
+      }
+      if (state.has_last_observation && dt_obs > 1e-4 && dt_obs <= kMaxDtSec) {
+        const double dpsi = wrapAngle(candidate->plate_yaw - state.last_plate_yaw);
+        // 换板时方位角会跳 90°，不能用来估计角速度
+        if (std::abs(dpsi) < kObservedOmegaMaxStep) {
+          const double omega_measured = dpsi / dt_obs;
+          state.omega_obs = (1.0 - kObservedOmegaAlpha) * state.omega_obs +
+                            kObservedOmegaAlpha * omega_measured;
+        }
+      }
+
+      // ---- 换板检测：板心位置相对常速度预测的跳变 ----
+      // 旋转靶可见的永远是"正对相机的那一块"，它的法线始终近似指向相机，
+      // 因此换板时真正跳变的是板心位置（圆周上 ~0.3 m）。
+      //
+      // 但单帧的大跳变也可能只是 PnP 离群/背景误检。平移靶横向来回运动时
+      // 这种离群并不少见，如果一见大跳变就切 spin，会让平移靶在
+      // translate/spin 之间反复横跳。这里要求**连续两帧**看到同一个新位置
+      // 才确认换板；单帧可疑观测直接丢弃（不喂给平移 EKF）。
+      const double jump_m = (candidate->position_world - state.plate.position()).norm();
+      // 门限随 dt 放大：掉帧时平移靶一个间隔本来就走了 v*dt，固定门限会误杀正常帧。
+      const double jump_limit = kBoardSwitchJumpM + kBoardSwitchSpeedRelMps * dt;
+      const bool large_jump = jump_m > jump_limit;
+      bool confirmed_switch = false;
+      bool suspicious = false;
+      if (large_jump) {
+        const double pending_age =
+            state.has_pending_switch
+                ? std::chrono::duration<double>(timestamp - state.pending_switch_time).count()
+                : 1e9;
+        if (state.has_pending_switch && pending_age < kPendingSwitchWindowSec &&
+            (candidate->position_world - state.pending_switch_position).norm() <
+                kPendingSwitchMatchM) {
+          confirmed_switch = true;
+        } else {
+          state.has_pending_switch = true;
+          state.pending_switch_position = candidate->position_world;
+          state.pending_switch_time = timestamp;
+          suspicious = true;
+        }
+      } else {
+        state.has_pending_switch = false;
+      }
+
+      // 旋转靶只通过"两次换板"判定（见上面的 confirmed_switch 分支）。
+      // 不再用"yaw 角速度持续偏大"作为进入条件：平移靶在换向/丢帧时
+      // PnP 的 yaw 也会抖动出 0.5~1 rad/s，误判代价比漏判大得多。
+      if (confirmed_switch) {
+        // 换板确认。单次换板不足以判定旋转靶：平移靶的大机动/离群也会造成
+        // 一次 0.2~0.4 m 的跳变。两个条件一起用：
+        //   1) 距离跳变：旋转靶换到相邻板时深度会变化，平移靶横向运动不会；
+        //   2) 2 s 内再次出现"位置明显不同"的换板。
+        const double old_range = (state.plate.position() - camera_world).norm();
+        const double range_step = candidate->range_m - old_range;
+        const bool rotation_like = std::abs(range_step) > kSwitchRangeStepM;
+        if (!rotation_like) {
+          state.has_last_confirmed_switch = false;
+          state.has_pending_switch = false;
+          state.plate.reset(candidate->position_world, state.plate.velocity());
+          state.plate_yaw = candidate->plate_yaw;
+          state.observation_filters[0].resetTo(candidate->position_world,
+                                               candidate->plate_yaw);
+          selected = candidate;
+          selected_slot = -1;
+          measurement_used = true;
+          used_yaw = candidate->plate_yaw;
+          pushClassVote(state, candidate->armor.class_id);
+          if (debugEnabled()) {
+            std::fprintf(stderr, "[dbg]   motion jump re-anchor jump=%.3fm dr=%.3fm\n", jump_m,
+                         range_step);
+          }
+        } else {
+        const double since_last =
+            state.has_last_confirmed_switch
+                ? std::chrono::duration<double>(timestamp - state.last_confirmed_switch_time)
+                      .count()
+                : 1e9;
+        const bool different_place =
+            !state.has_last_confirmed_switch ||
+            (candidate->position_world - state.last_confirmed_switch_position).norm() >
+                kSwitchRepeatMinMoveM;
+        const bool repeated = state.has_last_confirmed_switch &&
+                              since_last >= kSwitchMinIntervalSec &&
+                              since_last < kSwitchRepeatWindowSec && different_place;
+        state.has_last_confirmed_switch = true;
+        state.last_confirmed_switch_position = candidate->position_world;
+        state.last_confirmed_switch_time = timestamp;
+        state.has_pending_switch = false;
+        if (repeated) {
+          // 换板 = 车体转过约 90°。第一次换板之后已经有间隔可用，
+          // 用两次换板的间隔估计 |omega|；符号只是初值，进入 spin 后由主板切换方向修正。
+          const Eigen::Vector3d old_normal(std::cos(state.plate_yaw), std::sin(state.plate_yaw),
+                                           0.0);
+          const Eigen::Vector3d delta = candidate->position_world - state.plate.position();
+          const double cross = old_normal.x() * delta.y() - old_normal.y() * delta.x();
+          const double sign = cross >= 0.0 ? 1.0 : -1.0;
+          // 初值只用方向 + 典型角速度大小。两次"换板"的间隔在检测断续时
+          // 并不可靠（可能是漏检/误检），进入 spin 后由主板切换间隔再精估。
+          double omega_from_switch = sign * kSpinInitialOmega;
+          (void)since_last;
+          state.omega_obs = omega_from_switch;
+          state.last_switch_time = timestamp;
+          state.has_last_switch_time = true;
+          board_switch = true;
+          if (debugEnabled()) {
+            std::fprintf(stderr,
+                         "[dbg]   ROTATION confirmed since=%.2fs jump=%.3fm sign=%+.0f "
+                         "omega_init=%+.2f\n",
+                         since_last, jump_m, sign, omega_from_switch);
+          }
+          enterSpin(state, *candidate, timestamp);
+          // 本帧观测交给下面的旋转分支统一处理（避免重复更新）
+        } else {
+          // 第一次换板：重锚板心模型（保持速度），继续按平移靶跟踪。
+          state.plate.reset(candidate->position_world, state.plate.velocity());
+          state.plate_yaw = candidate->plate_yaw;
+          state.observation_filters[0].resetTo(candidate->position_world,
+                                               candidate->plate_yaw);
+          selected = candidate;
+          selected_slot = -1;
+          measurement_used = true;
+          used_yaw = candidate->plate_yaw;
+          pushClassVote(state, candidate->armor.class_id);
+          if (debugEnabled()) {
+            std::fprintf(stderr, "[dbg]   PLATE SWITCH re-anchor jump=%.3fm\n", jump_m);
+          }
+        }
+        }
+      } else if (!suspicious) {
+        // ---- PnP 时间平滑 + 平移 EKF 更新 ----
+        const SmoothedMeasurement smoothed = smoothMeasurement(
+            state.observation_filters[0], *candidate, state.omega_obs, state.plate.velocity(),
+            timestamp);
+        const double sigma = measurementSigma(*candidate);
+        const double gate = (state.phase == TrackPhase::kTracking) ? kGateChi2 : (4.0 * kGateChi2);
+        if (state.plate.update(smoothed.position_world, sigma, gate)) {
+          state.plate_yaw = smoothed.yaw;
+          selected = candidate;
+          selected_slot = -1;
+          measurement_used = true;
+          used_yaw = smoothed.yaw;
+          pushClassVote(state, candidate->armor.class_id);
+        }
       }
     }
   }
 
-  // ---------------- 4. 状态机迁移 ----------------
-  bool measurement_used = false;
-  bool switch_occurred = false;  // 本帧是否发生换板（供状态机区分"重捕获"与"换板"）
-  if (selected != nullptr) {
-    const double gate = (state.phase == TrackPhase::kTracking) ? kGateChi2 : (4.0 * kGateChi2);
-    if (!state.ekf.initialized) {
-      // 初始化：默认进入"板中心模型"，状态量 c 直接就是被观测装甲板的中心，
-      // offset 置零——平移跟踪时不做任何 lever 拉扯。
-      state.vehicle_center_model = false;
-      state.vehicle_model_hold_frames = 0;
-      state.omega_obs = 0.0;
-      state.ekf.reset(selected->position_world, Eigen::Vector3d::Zero());
-      state.ekf.x(6) = selected->plate_yaw;  // 偏航初值取观测板的方位角
-      measurement_used = true;
-    } else {
-      // ---------------- 4a. 换板检测 ----------------
-      // 目标旋转时会在相邻两块板之间切换。换板瞬间"板中心"本身是真的跳变（圆周上 ~0.3 m），
-      // 但此时观测的板朝向也同时换了 90°，若直接把新观测塞进 EKF，会出现
-      //   1) 位置观测与旧偏航互相矛盾（雅可比按旧 psi 计算）；
-      //   2) 用新观测去更新还会把 omega 估歪，
-      // 表现为预测框突然变形、乱飞。
-      // 因此换板那一帧只做"偏航 90° 整数倍重锚 + 状态基准换算"，然后照常更新。
-      const double quarter = kPi / 2.0;
-      const double diff = wrapAngle(selected->plate_yaw - state.ekf.x(6));
-      const double k = std::round(diff / quarter);
-      const double residual = std::abs(wrapAngle(diff - k * quarter));
-
-      // (1) 偏航跳变：候选板方位角与当前 psi 相差"接近 90°"（而不是任意 90° 整数倍）。
-      //     这样能排除平面 PnP 的 180° 翻转二义性（那种情况位置并不会跳变），
-      //     只有在 yaw 差确实落在 90° 附近时才考虑换板。
-      const double yaw_gap_abs = std::abs(wrapAngle(diff));
-      const bool yaw_jump =
-          residual < kSwitchBoardTolerance && yaw_gap_abs > 1.0 && yaw_gap_abs < 2.2;
-      // (2) 位置跳变：候选板中心与"模型预测的当前板中心"相距过远
-      //     （>kBoardSwitchJumpM；同板正常帧的偏差只有毫米级）。
-      //     板中心模式下模型预测位置就是状态量 c 本身；车体中心模式下是 c + Rz(psi)*lever。
-      const Eigen::Vector3d predicted_plate_world =
-          state.vehicle_center_model
-              ? armorWorldAt(state.ekf.x.head<3>(), state.ekf.x(6))
-              : state.ekf.x.head<3>();
-      const double jump_m =
-          (selected->tvec_camera -
-           extrinsic.gimbalToCamera(imu_q.inverse() * predicted_plate_world))
-              .norm();
-
-      // 两个条件同时满足才算换板：只差偏航角不跳位置，多半是法线翻转而不是换板。
-      const bool switching = yaw_jump && jump_m > kBoardSwitchJumpM;
-      if (switching) {
-        switch_occurred = true;
-        // ---------------- 换板瞬间的处理 ----------------
-        // 问题：换板时神经网络看到的是圆周上另一块板，板中心位置真实跳变 ~0.3 m。
-        //      若不处理直接更新，滤波器会把这次跳变解释成"目标在极短时间内平移了
-        //      0.3 m"，从而算出极大的平移速度，预测框沿着虚假速度飞出去。
-        //
-        // 处理：
-        //   1) 把偏航角按 90° 整数倍重锚到新板上（psi += k*90°）；
-        //   2) 若当前还是板中心模型，切换成车体中心模型，并用本帧新观测反推车体中心：
-        //        c_vehicle = p_obs(new plate) - Rz(psi_new) * lever
-        //      这样观测模型 h(x) = A*(c + Rz(psi)*lever) + b 与本帧观测完全一致，
-        //      位置残差≈0，既不会产生虚假平移速度，也不会丢掉这一帧观测；
-        //   3) 角速度取板中心模式下由相邻帧方位角变化估计出的 omega_obs，
-        //      让预测框能立即沿圆周推进；
-        //   4) **绝对不清空平移速度** vx/vy，目标边跑边转时预测框继续跟着跑。
-        const double psi_new = wrapAngle(state.ekf.x(6) + k * quarter);
-        if (!state.vehicle_center_model) {
-          const Eigen::Vector3d center_world_new =
-              selected->position_world - TargetEkf::rz(psi_new) * lever_body;
-          state.ekf.x.head<3>() = center_world_new;
-          state.ekf.x(7) = state.omega_obs;
-          state.vehicle_center_model = true;
-        }
-        state.ekf.x(6) = psi_new;
-        state.vehicle_model_hold_frames = kVehicleModelHoldFrames;
-        // 换板后预测对象已经是另一块板，旧的误差样本不可比，清空平滑窗口
-        state.prediction_error_history.clear();
+  // 3c. 旋转模型：整车形态更新，所有关联上的候选板都参与融合。
+  // 同一帧看到两块板（例如正面一块 + 侧面一块）时，两次更新一起约束
+  // 车体中心/半径/偏航角，比只跟踪一块板收敛快得多。
+  std::array<bool, 4> slot_observed{};
+  std::array<double, 4> slot_facing{-2.0, -2.0, -2.0, -2.0};
+  std::array<double, 4> slot_yaw{};
+  std::array<Eigen::Vector3d, 4> slot_position{};
+  if (state.model == TrackModel::kSpin && state.spin.initialized) {
+    ++state.spin_frames;
+    const double center_range = (state.spin.center() - camera_world).norm();
+    for (const ArmorObservation& candidate : candidates) {
+      // 同一辆车的四块板到相机的距离与车体中心相差不超过半径（0.21 m），
+      // 距离明显不同的候选是背景误检，不参与整车状态更新。
+      if (std::abs(candidate.range_m - center_range) > kSpinRangeGateM) {
         if (debugEnabled()) {
-          std::fprintf(stderr,
-                       "[dbg]   BOARD SWITCH yaw_jump=%d jump=%.3fm k=%+.0f psi=%+.2f "
-                       "omega=%+.2f v_xy=%.2f model=%s\n",
-                       static_cast<int>(yaw_jump), jump_m, k, state.ekf.x(6), state.ekf.x(7),
-                       state.ekf.x.segment<2>(3).norm(),
-                       state.vehicle_center_model ? "vehicle-center" : "plate-center");
+          std::fprintf(stderr, "[dbg]   spin range reject rng=%.2f center=%.2f\n",
+                       candidate.range_m, center_range);
+        }
+        continue;
+      }
+      // 板太侧时方位角量测不可靠（平面 PnP 会翻转），只用量测位置。
+      // facing 由 buildObservation 用重投影修正后的 yaw 算出，斜视角信息更可靠。
+      const double facing = candidate.facing;
+      const bool yaw_reliable = facing > kSpinYawMinFacing;
+
+      const int slot = chooseSpinSlot(state.spin, candidate, yaw_reliable);
+      const double distance =
+          (candidate.position_world - state.spin.platePosition(slot)).norm();
+      if (distance > kSpinAssocGateM) continue;
+
+      // 方位角残差过大说明槽位/偏航对不上（刚换板或 yaw 二义解给错），
+      // 这一帧只用量测位置更新，不让 yaw 把 omega 拉飞。
+      const double yaw_residual =
+          wrapAngle(candidate.plate_yaw - state.spin.plateAngle(slot));
+      const bool use_yaw = yaw_reliable && std::abs(yaw_residual) < kSpinYawMaxResidual;
+
+      const SmoothedMeasurement smoothed = smoothMeasurement(
+          state.observation_filters[static_cast<std::size_t>(slot)], candidate, state.spin.omega(),
+          state.spin.plateVelocity(slot), timestamp);
+      const bool used = state.spin.update(smoothed.position_world, smoothed.yaw, slot, use_yaw,
+                                          spinMeasurementSigma(candidate), kSpinYawSigma,
+                                          kSpinGateChi2);
+      if (debugEnabled() && (!used || state.spin_frames % 10 == 0)) {
+        std::fprintf(stderr,
+                     "[dbg]   spin-upd ok=%d slot=%d dist=%.2f yaw_res=%+.2f use_yaw=%d "
+                     "r=%.3f th=%+.2f om=%+.2f\n",
+                     static_cast<int>(used), slot, distance, yaw_residual,
+                     static_cast<int>(use_yaw), state.spin.radius(), state.spin.theta(),
+                     state.spin.omega());
+      }
+      if (used) {
+        slot_observed[static_cast<std::size_t>(slot)] = true;
+        slot_facing[static_cast<std::size_t>(slot)] = facing;
+        slot_yaw[static_cast<std::size_t>(slot)] = smoothed.yaw;
+        slot_position[static_cast<std::size_t>(slot)] = smoothed.position_world;
+        measurement_used = true;
+        pushClassVote(state, candidate.armor.class_id);
+        if (selected == nullptr) {
+          selected = &candidate;
+          selected_slot = slot;
+          used_yaw = smoothed.yaw;
         }
       }
+    }
+    // ---- 主板切换 -> 角速度估计 ----
+    // 旋转靶可见的总是"正对相机的那块板"，单靠板位置量测无法区分
+    // "车体在转"和"换了一块板"。这里跟踪一块主装甲板：
+    //   - 主板可见（且没有接近侧对）时，持续记录它的位置；
+    //   - 主板连续若干帧不可见/接近侧对，说明它已经转出视野，改跟踪另一块可见板；
+    //   - 主板每次切换 = 车体转过 90°，两次切换的间隔给出 |omega| = (pi/2)/Δt，
+    //     方向由"旧板径向 × 板心位移"的叉积符号给出（+90° 与 -90° 切向相反）。
+    // 这个估计不依赖槽位编号，作为强先验写回 EKF；板位置量测只修正 theta/中心/半径。
+    const int primary = std::max(0, std::min(3, state.spin_primary_slot));
+    const bool primary_visible = slot_observed[static_cast<std::size_t>(primary)];
+    if (primary_visible) {
+      const Eigen::Vector3d previous_primary_position = state.spin_primary_position;
+      state.spin_primary_lost_frames = 0;
+      state.spin_primary_last_seen = timestamp;
+      state.spin_primary_position = slot_position[static_cast<std::size_t>(primary)];
 
-      // 本帧观测对应的效 lever：
-      //   板中心模型 -> 0（EKF 直接跟踪神经网络给出的装甲板中心）
-      //   车体中心模型 -> (r,0,0)（由车体中心 + 偏航角反推板位）
-      const Eigen::Vector3d lever_eff =
-          state.vehicle_center_model ? lever_body : Eigen::Vector3d::Zero();
-
-      // 只要看到装甲板就立刻喂给 EKF 更新（换板那一帧也一样）：
-      // 偏航角已在上面按 90° 整数倍重锚，观测模型与本帧板位一致，
-      // 换板引起的板中心跳变会被正确地解释成"偏航转了 90°"，而不是虚假的平移。
-      // 马氏距离门限：超出则认为这块候选与当前目标不是同一块板（误检或换了目标），
-      // 本帧不使用它，交给下面按丢帧处理，避免滤波器被带偏。
-      measurement_used = state.ekf.update(selected->tvec_camera, A, b, lever_eff,
-                                          kMeasurementSigmaM, gate, kLeverSwitchSigmaM,
-                                          selected->tvec_camera);
-      // 更新后的健康检查：数值病态（NaN/Inf）或位置发散时立即丢弃这次更新结果，
-      // 回到 LOST 等下一帧重新初始化，避免"无穷大观测把滤波器锁死"。
-      if (!filterHealthy(state.ekf)) {
-        std::fprintf(stderr, "[lesson04] EKF update diverged (pos=%.2f) -> resetLock\n",
-                     state.ekf.x.head<3>().norm());
-        resetLock(state);
-        selected = nullptr;
-        measurement_used = false;
-      } else if (measurement_used) {
-        clampVelocity(state.ekf);  // 速度限幅
-      }
-
-      if (selected != nullptr && !state.vehicle_center_model) {
-        // ---------------- 板中心模式：psi/omega 只作记录，不参与位置更新 ----------------
-        // 位置由观测直接给出（lever=0），不会被偏航角误差横向拉扯。
-        // psi 直接跟随观测板的方位角，用于画框时重建板姿态；
-        // omega 用相邻帧同一块板的方位角变化做 EMA，作为将来换板时的初值。
-        const double dpsi = wrapAngle(selected->plate_yaw - state.last_plate_yaw);
-        if (state.has_last_observation && dt > 1e-4 &&
-            std::abs(dpsi) < kObservedOmegaMaxStep) {
-          const double omega_meas = dpsi / dt;
-          state.omega_obs = (1.0 - kObservedOmegaAlpha) * state.omega_obs +
-                            kObservedOmegaAlpha * omega_meas;
+      // ---- 用主板的板方位角漂移判定真实旋转方向 ----
+      // 同一块主板可见期间，它的外法线方位角以 omega 匀速变化（板跟着车体转）。
+      // 板位置、槽位方向、进入 spin 时的符号都可能出错，但"同一块板的 yaw
+      // 往哪边漂"是物理量，符号可靠。用 PnP 平滑后的 yaw 做差分。
+      const double yaw_now = slot_yaw[static_cast<std::size_t>(primary)];
+      if (state.has_spin_last_primary_yaw) {
+        const double dt_phase =
+            std::chrono::duration<double>(timestamp - state.spin_last_primary_yaw_time).count();
+        const double jump = (state.spin_primary_position - previous_primary_position).norm();
+        const double dyaw = wrapAngle(yaw_now - state.spin_last_primary_yaw);
+        if (dt_phase > 0.02 && dt_phase < 0.40 && jump < 0.18 && std::abs(dyaw) < 0.5) {
+          const double rate = std::clamp(dyaw / dt_phase, -5.0, 5.0);
+          state.spin_yaw_rate_ema = 0.9 * state.spin_yaw_rate_ema + 0.1 * rate;
+          ++state.spin_yaw_samples;
+          if (state.spin_yaw_samples >= 8 && std::abs(state.spin_yaw_rate_ema) > 0.4) {
+            // 先纠正符号（方向比大小更关键），样本足够多后再精估大小。
+            const double sign = state.spin_yaw_rate_ema >= 0.0 ? 1.0 : -1.0;
+            state.omega_obs = sign * std::abs(state.omega_obs);
+            if (state.spin_yaw_samples >= 15 && std::abs(state.spin_yaw_rate_ema) < 4.0) {
+              // 同一块主板的板方位角漂移就是车体角速度，比换板间隔可靠：
+              // 样本足够后以它为主，换板间隔估计只做慢修正。
+              state.omega_obs = 0.3 * state.omega_obs + 0.7 * state.spin_yaw_rate_ema;
+            }
+          }
         }
-        state.ekf.x(6) = selected->plate_yaw;
-        state.ekf.x(7) = state.omega_obs;
-        state.ekf.P(6, 6) = 0.05 * 0.05;  // 偏航由观测直接给出，视为高置信
-      } else if (selected != nullptr) {
-        // ---------------- 车体中心模型：目标是否已经转停 ----------------
-        if (switch_occurred) {
-          state.vehicle_model_hold_frames = kVehicleModelHoldFrames;
-        } else if (state.vehicle_model_hold_frames > 0) {
-          --state.vehicle_model_hold_frames;
-        } else if (std::abs(state.ekf.x(7)) < kVehicleModelExitOmega) {
-          // 保持帧数用完且角速度已很小：切回板中心模型。
-          // 状态量 c 从"车体中心"换算成"当前被跟踪板的中心"：c = c + Rz(psi)*lever。
-          state.ekf.x.head<3>() =
-              TargetEkf::armorPosition(state.ekf.x.head<3>(), state.ekf.x(6), lever_body);
-          state.vehicle_center_model = false;
-          state.omega_obs = state.ekf.x(7);
+      }
+      state.spin_last_primary_yaw = yaw_now;
+      state.spin_last_primary_yaw_time = timestamp;
+      state.has_spin_last_primary_yaw = true;
+    } else {
+      ++state.spin_primary_lost_frames;
+    }
+    // 主板必须"持续看不到"一段时间才算转出视野。检测本身会隔帧丢失，
+    // 用固定帧数或瞬时 facing 判断都会让主板在相邻两块板之间来回跳。
+    const double primary_missing_sec =
+        std::chrono::duration<double>(timestamp - state.spin_primary_last_seen).count();
+    if (!primary_visible && primary_missing_sec > kSpinPrimaryLostSec) {
+      int new_slot = -1;
+      double best_facing = kSpinPrimaryMinFacing;
+      for (int slot = 0; slot < 4; ++slot) {
+        if (slot == primary || !slot_observed[static_cast<std::size_t>(slot)]) continue;
+        if (slot_facing[static_cast<std::size_t>(slot)] > best_facing) {
+          best_facing = slot_facing[static_cast<std::size_t>(slot)];
+          new_slot = slot;
+        }
+      }
+      if (new_slot >= 0) {
+        const int cyclic = (new_slot - primary + 4) % 4;  // 1 或 3 表示相邻板
+        // 方向：槽位编号是锚定在观测板上的，相邻物理板在槽位网格上相差 +1/-1。
+        // 这比"位置叉积"符号稳定得多（PnP 位置噪声会让叉积符号来回翻）。
+        const double sign = (cyclic == 1) ? 1.0 : -1.0;
+        if (cyclic == 1 || cyclic == 3) {
+          if (state.has_spin_primary_switch) {
+            const double period =
+                std::chrono::duration<double>(timestamp - state.spin_primary_switch_time).count();
+            if (period > 0.40 && period < 1.60) {
+              const double magnitude = (kPi / 2.0) / period;
+              const double estimate = sign * magnitude;
+              // 槽位方向是物理量，比进入 spin 时的初值可靠得多：
+              // 方向与当前估计相反时直接改（说明初值符号错了）；
+              // 方向一致才做平滑。
+              if (state.omega_obs * estimate < 0.0) {
+                state.omega_obs = estimate;
+              } else {
+                // 换板间隔对漏检非常敏感（丢一次间隔就翻倍、角速度减半），
+                // 只把它当慢速修正；主板的 yaw 漂移才是连续、物理的角速度。
+                state.omega_obs = 0.75 * state.omega_obs + 0.25 * estimate;
+              }
+              state.omega_obs = std::clamp(state.omega_obs, -kSpinOmegaMaxEstimate,
+                                           kSpinOmegaMaxEstimate);
+              if (debugEnabled()) {
+                std::fprintf(stderr,
+                             "[dbg]   primary switch %d->%d period=%.2fs sign=%+.0f "
+                             "omega=%+.2f\n",
+                             primary, new_slot, period, sign, state.omega_obs);
+              }
+            }
+          }
+          state.spin_primary_switch_time = timestamp;
+          state.has_spin_primary_switch = true;
+        } else {
+          // 跳过不止一块板（180° 或关联异常）：重新计时，不更新 omega。
+          state.spin_primary_switch_time = timestamp;
+          state.has_spin_primary_switch = true;
+        }
+        state.spin_primary_slot = new_slot;
+        state.spin_primary_position = slot_position[static_cast<std::size_t>(new_slot)];
+        state.spin_primary_lost_frames = 0;
+        state.last_switch_time = timestamp;
+        state.has_last_switch_time = true;
+      }
+    }
+    // 主板的相位漂移符号是真实旋转方向，优先级高于主板切换/初值给出的符号。
+    if (state.spin_yaw_samples >= 8 && std::abs(state.spin_yaw_rate_ema) > 0.4) {
+      const double sign = state.spin_yaw_rate_ema >= 0.0 ? 1.0 : -1.0;
+      state.omega_obs = sign * std::abs(state.omega_obs);
+    }
+    // omega 作为强先验写回：把 theta/omega 的互协方差清零，
+    // 后续位置更新只修正 theta/中心/半径，不再间接改动 omega。
+    state.spin.x(8) = state.omega_obs;
+    const double omega_prior = 0.15 * 0.15;
+    state.spin.P(8, 8) = std::min(state.spin.P(8, 8), omega_prior);
+    state.spin.P(7, 8) = 0.0;
+    state.spin.P(8, 7) = 0.0;
+  }
+
+  // 3d-0. 当前瞄准板快转到侧面 + 本帧丢检：立刻换到剩下最好的观测板
+  //
+  // 讲义/实车经验：板转到接近侧面时 PnP 已经不可信，继续用模型盲推 250 ms
+  // 没有意义。此时如果画面里还有别的板（同一辆车的另一块，或另一个高置信度
+  // 目标），直接切过去，比在 TEMP_LOST 里继续外推更稳。
+  if (selected == nullptr && (state.phase == TrackPhase::kTracking ||
+                              state.phase == TrackPhase::kTempLost)) {
+    Eigen::Vector3d current_position = Eigen::Vector3d::Zero();
+    double current_yaw = 0.0;
+    bool has_current = false;
+    if (state.model == TrackModel::kSpin && state.spin.initialized) {
+      const int slot = std::max(0, std::min(3, state.aim_slot));
+      current_position = state.spin.platePosition(slot);
+      current_yaw = state.spin.plateAngle(slot);
+      has_current = true;
+    } else if (state.plate.initialized) {
+      current_position = state.plate.position();
+      current_yaw = state.plate_yaw;
+      has_current = true;
+    }
+    if (has_current) {
+      const Eigen::Vector3d to_camera = camera_world - current_position;
+      const double current_facing =
+          to_camera.norm() > 1e-6
+              ? Eigen::Vector3d(std::cos(current_yaw), std::sin(current_yaw), 0.0)
+                    .dot(to_camera.normalized())
+              : 1.0;
+      if (current_facing < kTargetFacingHandoffMin) {
+        const ArmorObservation* replacement = nullptr;
+        double best_score = -std::numeric_limits<double>::max();
+        for (const ArmorObservation& candidate : candidates) {
+          if (candidate.armor.confidence < kReplacementMinConfidence) continue;
+          const double distance =
+              (candidate.position_world - current_position).norm();
+          if (distance > kReplacementMaxDistanceM) continue;
+          const Eigen::Vector3d to_cam = camera_world - candidate.position_world;
+          const double facing =
+              to_cam.norm() > 1e-6
+                  ? Eigen::Vector3d(std::cos(candidate.plate_yaw),
+                                    std::sin(candidate.plate_yaw), 0.0)
+                        .dot(to_cam.normalized())
+                  : 0.0;
+          const double score = facing + 0.5 * candidate.armor.confidence;
+          if (score > best_score) {
+            best_score = score;
+            replacement = &candidate;
+          }
+        }
+        if (replacement != nullptr) {
+          if (state.model == TrackModel::kSpin && state.spin.initialized) {
+            const double previous_omega = state.omega_obs;
+            enterSpin(state, *replacement, timestamp);
+            state.omega_obs = previous_omega;
+            state.spin.x(8) = state.omega_obs;
+            state.spin.P(8, 8) = std::min(state.spin.P(8, 8), 0.15 * 0.15);
+            state.spin.P(7, 8) = 0.0;
+            state.spin.P(8, 7) = 0.0;
+          } else {
+            state.plate.reset(replacement->position_world, state.plate.velocity());
+            state.plate_yaw = replacement->plate_yaw;
+            state.observation_filters[0].resetTo(replacement->position_world,
+                                                 replacement->plate_yaw);
+          }
+          state.has_pending_switch = false;
+          state.has_last_confirmed_switch = false;
+          state.phase = TrackPhase::kTracking;
+          state.last_seen_time = timestamp;
+          state.locked_lost_frames = 0;
+          selected = replacement;
+          selected_slot = state.model == TrackModel::kSpin ? state.aim_slot : -1;
+          measurement_used = true;
+          used_yaw = replacement->plate_yaw;
+          pushClassVote(state, replacement->armor.class_id);
           if (debugEnabled()) {
-            std::fprintf(stderr, "[dbg]   back to plate-center model (omega=%.2f)\n",
-                         state.ekf.x(7));
+            std::fprintf(stderr,
+                         "[dbg]   HANDOFF side-on (facing=%.2f) -> cls=%d conf=%.2f\n",
+                         current_facing, replacement->armor.class_id,
+                         replacement->armor.confidence);
           }
         }
       }
     }
+  }
 
+  // 3d. 选板策略（旋转靶）：预测命中时刻四块板的位置与朝向，选最正对己方的一块
+  updateAimSelection(state, camera_world);
+
+  // 3e. 转停检测：角速度持续足够小 -> 切回平移模型
+  if (state.model == TrackModel::kSpin && state.spin.initialized &&
+      (state.phase == TrackPhase::kTracking || state.phase == TrackPhase::kTempLost)) {
+    if (std::abs(state.spin.omega()) < kSpinExitOmega) {
+      ++state.spin_still_frames;
+    } else {
+      state.spin_still_frames = 0;
+    }
+    const double since_switch =
+        std::chrono::duration<double>(timestamp - state.last_switch_time).count();
+    if (state.spin_still_frames >= kSpinExitFrames || since_switch > kSpinNoSwitchExitSec) {
+      exitSpinToPlate(state, state.aim_slot);
+    }
+  }
+
+  // ---------------- 4. 状态机迁移 ----------------
+  if (selected != nullptr) {
     switch (state.phase) {
       case TrackPhase::kLost:
         if (measurement_used) {
@@ -1039,11 +1826,8 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
           state.last_seen_time = timestamp;
           state.lost_watchdog_frames = 0;
         }
-        // 看到板子但没被采用的情况由下面的 LOST 看门狗统一计数
         break;
       case TrackPhase::kDetecting: {
-        // 滑窗命中计数：命中记 1、丢帧记 0，窗口内命中数达标即锁定。
-        // 目标硬锁：编号一旦确定就不再改动；只有当前编号未知时才从本帧观测采纳。
         if (measurement_used) {
           if (!(state.locked_class_id >= 1)) {
             state.locked_class_id = selected->armor.class_id;
@@ -1063,22 +1847,14 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
         if (state.detect_streak >= kLockHitFrames) {
           state.phase = TrackPhase::kTracking;
         } else if (static_cast<int>(state.hit_window.size()) >= kLockWindowFrames) {
-          // 整个窗口都没有达到锁定条件：放弃这次候选，回到 LOST 重新挑板。
-          // 直接 resetLock，保证回到 LOST 时滤波器一定是干净的。
           resetLock(state);
         }
         break;
       }
       case TrackPhase::kTracking:
-        if (measurement_used) {
-          state.last_seen_time = timestamp;
-        } else {
-          // 门限拒绝：大概率是误检，保持 TRACKING，不污染滤波器
-        }
+        if (measurement_used) state.last_seen_time = timestamp;
         break;
       case TrackPhase::kTempLost:
-        // 重新看到并成功用上了观测就立刻回到 TRACKING，不做任何额外等待，
-        // 避免明明能看到板子却卡在 TEMP_LOST（cond=0）。
         if (measurement_used) {
           state.phase = TrackPhase::kTracking;
           state.last_seen_time = timestamp;
@@ -1086,11 +1862,8 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
         break;
     }
   } else {
-    // 本帧没有任何可用观测
     switch (state.phase) {
       case TrackPhase::kDetecting: {
-        // 没看到任何板：同样记入滑窗；窗口内命中够多仍可锁定（用 EKF 外推），
-        // 否则退回 LOST 重新挑板。
         state.hit_window.push_back(false);
         while (static_cast<int>(state.hit_window.size()) > kLockWindowFrames) {
           state.hit_window.pop_front();
@@ -1107,31 +1880,42 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
       case TrackPhase::kTracking:
         state.phase = TrackPhase::kTempLost;
         state.temp_lost_since = timestamp;
-        // 进入 TEMP_LOST：只用 EKF 外推；一旦重新看到同一块板就立刻恢复观测更新。
         break;
       case TrackPhase::kTempLost: {
         const double lost_sec =
             std::chrono::duration<double>(timestamp - state.temp_lost_since).count();
-        if (lost_sec > kTempLostGraceSec) resetLock(state);
+        const double grace =
+            state.model == TrackModel::kSpin ? kSpinTempLostGraceSec : kTempLostGraceSec;
+        if (lost_sec > grace) {
+          if (debugEnabled()) {
+            std::fprintf(stderr, "[dbg]   TEMP_LOST timeout %.2fs model=%s -> reset\n",
+                         lost_sec, modelName(state.model));
+          }
+          resetLock(state);
+        }
         break;
       }
       case TrackPhase::kLost:
-        // 一帧都没看到：交给下面的 LOST 看门狗计数
         break;
     }
   }
 
-  // TEMP_LOST 超时也可能在本帧走到（上一帧已进入 TEMP_LOST 且本帧仍未观测到）
   if (state.phase == TrackPhase::kTempLost) {
     const double lost_sec = std::chrono::duration<double>(timestamp - state.temp_lost_since).count();
-    if (lost_sec > kTempLostGraceSec) resetLock(state);
+    const double grace =
+        state.model == TrackModel::kSpin ? kSpinTempLostGraceSec : kTempLostGraceSec;
+    if (lost_sec > grace) {
+      if (debugEnabled()) {
+        std::fprintf(stderr, "[dbg]   TEMP_LOST timeout %.2fs (tail) model=%s -> reset\n",
+                     lost_sec, modelName(state.model));
+      }
+      resetLock(state);
+    }
   }
 
+  // 类型一致性投票在每次成功更新时已由 pushClassVote 完成。
+
   // ---------------- LOST 看门狗 ----------------
-  // 无论本帧是"没看到板"还是"看到了但没用上"，只要处于 LOST 且没有有效观测就累加；
-  // 连续 kLostWatchdogFrames 帧没有有效观测时强制清空滤波器。
-  // 这样即使有某种残留的病态状态（NaN、发散、错误的锁定编号）让选板一直失败，
-  // 也会在固定帧数内被彻底清掉，回到干净的 LOST -> DETECTING -> TRACKING 路径。
   if (state.phase == TrackPhase::kLost) {
     if (measurement_used) {
       state.lost_watchdog_frames = 0;
@@ -1141,6 +1925,8 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
         std::fprintf(stderr, "[lesson04] LOST watchdog fired after %d frames -> resetLock\n",
                      state.lost_watchdog_frames);
         resetLock(state);
+        selected = nullptr;
+        measurement_used = false;
       }
     }
   } else {
@@ -1148,24 +1934,22 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
   }
 
   // ---------------- 目标硬锁（ID Lock）超时解锁 ----------------
-  // 处于锁定态（TRACKING / TEMP_LOST）且锁定编号已知时：
-  //   - 本帧成功用上了该编号观测  -> 计数清零；
-  //   - 本帧没有用上（丢检，或被硬锁挡掉的其他编号观测）-> 累加；
-  // 连续 kIdLockLostFrames 帧都没有用上，说明目标确实跑掉了：
-  // 强制解除锁定（清空 locked_class_id）并 resetLock，下一帧即可重新挑选目标。
-  // 注意：短暂丢检期间锁定的 ID 保持不变，即使视野里出现别的编号也不会更新 EKF。
   const bool id_locked = state.locked_class_id >= 1;
-  if (id_locked && (state.phase == TrackPhase::kTracking ||
-                    state.phase == TrackPhase::kTempLost)) {
+  if (id_locked &&
+      (state.phase == TrackPhase::kTracking || state.phase == TrackPhase::kTempLost)) {
     if (measurement_used) {
       state.locked_lost_frames = 0;
     } else {
       ++state.locked_lost_frames;
-      if (state.locked_lost_frames >= kIdLockLostFrames) {
+      const int id_lock_limit =
+          state.model == TrackModel::kSpin ? kIdLockLostFramesSpin : kIdLockLostFrames;
+      if (state.locked_lost_frames >= id_lock_limit) {
         std::fprintf(stderr,
                      "[lesson04] ID LOCK timeout: id=%d lost %d frames -> unlock & resetLock\n",
                      state.locked_class_id, state.locked_lost_frames);
-        resetLock(state);  // 内部会把 locked_class_id 清成 -1，即解除硬锁
+        resetLock(state);
+        selected = nullptr;
+        measurement_used = false;
       }
     }
   } else {
@@ -1173,8 +1957,6 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
   }
 
   // ---------------- 5. 保存本帧观测（画框 / 下一帧关联） ----------------
-  // 只要本帧有合法观测就保存，即使它没有被 EKF 采用（例如换板盲推期）。
-  // 这样画框用的板朝向、尺寸、板心位置始终是最新的，盲推期间框也不会被拉歪。
   if (selected != nullptr) {
     state.has_last_observation = true;
     state.last_armor = selected->armor;
@@ -1182,12 +1964,23 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
     state.last_tvec_camera = selected->tvec_camera;
     state.last_half_w = selected->half_w;
     state.last_half_h = selected->half_h;
-    state.last_lever_body = lever_body;
-    state.last_plate_yaw = selected->plate_yaw;
+    state.last_observed_slot = selected_slot;
+    if (state.model == TrackModel::kSpin) {
+      state.last_plate_yaw = selected->plate_yaw;
+    } else {
+      state.last_plate_yaw = used_yaw;
+    }
   }
 
   // ---------------- 6. 真值与误差对比 ----------------
-  // truth 已在第 1 步构建（用于大小板尺寸判定），这里直接复用。
+  state.has_pnp_error = false;
+  state.has_prediction_error = false;
+  state.has_estimated_box = false;
+  state.has_predicted_box = false;
+  state.prediction_valid = false;
+  state.has_vehicle_center_px = false;
+  state.spin_plate_count = 0;
+
   if (debugEnabled() && truth.valid && !candidates.empty()) {
     for (const ArmorObservation& c : candidates) {
       Eigen::Vector3d truth_center;
@@ -1197,38 +1990,74 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
                    "ratio=%.4f big=%d cls=%d\n",
                    c.tvec_camera.x(), c.tvec_camera.y(), c.tvec_camera.z(), c.tvec_camera.norm(),
                    truth_center.x(), truth_center.y(), truth_center.z(), truth_center.norm(),
-                   c.tvec_camera.norm() / truth_center.norm(), static_cast<int>(c.armor.large_armor),
-                   c.armor.class_id);
+                   c.tvec_camera.norm() / truth_center.norm(),
+                   static_cast<int>(c.armor.large_armor), c.armor.class_id);
     }
     std::fprintf(stderr, "[dbg]   truth armors=%zu\n", truth.armor_centers_camera.size());
-  }
-  if (debugEnabled() && !truth.valid) {
-    std::fprintf(stderr, "[dbg] truth invalid: gt.valid=%d frames=%zu\n",
-                 static_cast<int>(state.ground_truth.valid), state.ground_truth.transforms.size());
-    for (const TfTransform& item : state.ground_truth.transforms) {
-      std::fprintf(stderr, "[dbg]   tf %s <- %s\n", item.parent.c_str(), item.child.c_str());
+    // 真值几何核对：把与当前观测同一辆车的 4 块板聚在一起，估计真实中心/半径。
+    if (selected != nullptr) {
+      Eigen::Vector3d seed;
+      if (nearestTruthArmor(truth, selected->tvec_camera, 1.0, seed)) {
+        Eigen::Vector3d sum = Eigen::Vector3d::Zero();
+        int count = 0;
+        for (const Eigen::Vector3d& p : truth.armor_centers_camera) {
+          if ((p - seed).norm() < 0.6) {
+            sum += p;
+            ++count;
+          }
+        }
+        if (count >= 2) {
+          const Eigen::Vector3d center = sum / static_cast<double>(count);
+          double min_r = std::numeric_limits<double>::max();
+          double max_r = 0.0;
+          for (const Eigen::Vector3d& p : truth.armor_centers_camera) {
+            if ((p - seed).norm() < 0.6) {
+              const double r = (p - center).norm();
+              min_r = std::min(min_r, r);
+              max_r = std::max(max_r, r);
+            }
+          }
+          std::array<double, 4> angles{0.0, 0.0, 0.0, 0.0};
+          int angle_count = 0;
+          const Eigen::Vector3d center_world =
+              world_from_gimbal * extrinsic.cameraToGimbal(center);
+          for (const Eigen::Vector3d& p : truth.armor_centers_camera) {
+            if ((p - seed).norm() < 0.6 && angle_count < 4) {
+              const Eigen::Vector3d p_world =
+                  world_from_gimbal * extrinsic.cameraToGimbal(p);
+              const Eigen::Vector3d radial = p_world - center_world;
+              angles[static_cast<std::size_t>(angle_count++)] =
+                  rad2deg(std::atan2(radial.y(), radial.x()));
+            }
+          }
+          std::sort(angles.begin(), angles.begin() + angle_count);
+          std::fprintf(stderr,
+                       "[dbg]   truth-vehicle n=%d center=(%.3f %.3f %.3f)|%.3f| r=[%.3f %.3f] "
+                       "angles=[",
+                       count, center.x(), center.y(), center.z(), center.norm(), min_r, max_r);
+          for (int i = 0; i < angle_count; ++i) {
+            std::fprintf(stderr, "%.1f ", angles[static_cast<std::size_t>(i)]);
+          }
+          std::fprintf(stderr, "]\n");
+        }
+      }
     }
   }
-  state.has_pnp_error = false;
-  state.has_prediction_error = false;
-  state.has_estimated_box = false;
-  state.has_predicted_box = false;
-  state.prediction_valid = false;
-  // 注意：suppress_prediction_box 只在换板那一帧被置位，由下面的预测分支消费后复位。
 
   if (measurement_used && selected != nullptr) {
     Eigen::Vector3d truth_center;
     if (nearestTruthArmor(truth, selected->tvec_camera, kTruthAssociateGateM, truth_center)) {
       if (debugEnabled()) {
         const Eigen::Vector3d err_cam = selected->tvec_camera - truth_center;
-        // 同时比较"真值投影到图像的中心"与"检测四点中心"，区分是图像口径还是 tf 口径的问题
         const cv::Vec3d zero_rvec(0.0, 0.0, 0.0);
         std::vector<cv::Point2f> truth_px;
         const cv::Vec3d truth_t(truth_center.x(), truth_center.y(), truth_center.z());
         cv::projectPoints(std::vector<cv::Point3f>{cv::Point3f(0.f, 0.f, 0.f)}, zero_rvec, truth_t,
                           calibration.matrix, calibration.distortion, truth_px);
-        const cv::Point2f quad_center = (selected->armor.corners[0] + selected->armor.corners[1] +
-                                         selected->armor.corners[2] + selected->armor.corners[3]) * 0.25f;
+        const cv::Point2f quad_center =
+            (selected->armor.corners[0] + selected->armor.corners[1] + selected->armor.corners[2] +
+             selected->armor.corners[3]) *
+            0.25f;
         std::fprintf(stderr,
                      "[dbg]   pnp_err_vec cam=(%+.4f %+.4f %+.4f) |%.4f| "
                      "truth_px=(%.1f %.1f) quad_px=(%.1f %.1f)\n",
@@ -1240,8 +2069,6 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
       state.pnp_range_error_mm = (selected->tvec_camera.norm() - truth_center.norm()) * 1000.0;
       state.pnp_reprojection_px = selected->reprojection_rms_px;
 
-      // 维护"真值节点偏置"的滑动平均估计（相机系）。它只是一个几何口径修正，
-      // 用于把预测误差里的固定偏置剥掉；滤波器完全不知道它的存在。
       const Eigen::Vector3d bias = selected->tvec_camera - truth_center;
       if (!state.has_truth_bias) {
         state.truth_bias_camera = bias;
@@ -1252,53 +2079,53 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
     }
   }
 
-  // ---------------- 7. 250 ms 预测与到点比对 ----------------
+  // ---------------- 7. 当前目标 / 250 ms 预测的 3D 视图 ----------------
   const bool tracking = state.phase == TrackPhase::kTracking ||
                         state.phase == TrackPhase::kTempLost;
+  const bool has_model = state.model == TrackModel::kSpin ? state.spin.initialized
+                                                          : state.plate.initialized;
 
-  // 画框前的一致性检查：投影框用的板朝向来自"上一次有效观测"，而预测/估计位置来自
-  // 当前偏航状态。若两者相差过大（例如刚换板、或目标在 TEMP_LOST 期间持续旋转而
-  // 没有新观测），继续用旧朝向投影就会得到一个被拉歪的框，因此直接不画。
-  // 这里不再据此禁画：一致性差时最多框略歪，仍然比完全不画更有用。
-  const bool plate_orientation_consistent = state.has_last_observation;
-
-  // ---------------- 7-0. 侧面视角的框基准切换（纯可视化） ----------------
-  // 问题：EKF 推算的是装甲板（车体）的 3D 几何中心，而神经网络绿框是"可见面积"的
-  // 2D 图像中心。目标转到接近侧面时透视形变很大，两者在画面上会明显错位。
-  // 处理：用当前偏航角判断视角。板外法线相对相机视线的夹角超过 45° 即视为侧面，
-  //   - 侧面（|yaw| > 45°）：黄框/橙框的基准点直接用本帧绿框中心（强行对齐），
-  //   - 正面/小角度（|yaw| <= 45°）：继续用 EKF 的 3D 投影点，保留平滑预测的连贯性。
-  // 只影响画框位置，不改任何滤波/预测数值；侧面时橙框相对绿框中心的偏移
-  // 取"预测板中心投影 - 估计板中心投影"的像素位移，保证仍能看出 250 ms 的预测方向。
-  bool side_view = false;
-  double side_yaw_deg = 0.0;
-  if (state.ekf.initialized) {
-    // 板外法线在世界系：Rz(psi) * (1,0,0)；转到相机系后与视线（相机 +z 轴反向）比较。
-    //   n_cam ≈ (0,0,-1) -> 正对相机，夹角 0°
-    //   n_cam ≈ (±1,0,0) -> 侧对相机，夹角 90°
-    const Eigen::Vector3d normal_world(std::cos(state.ekf.x(6)), std::sin(state.ekf.x(6)), 0.0);
-    const Eigen::Vector3d normal_camera = world_from_camera.transpose() * normal_world;
-    side_yaw_deg =
-        rad2deg(std::atan2(std::abs(normal_camera.x()), std::max(-normal_camera.z(), 1e-6)));
-    side_view = side_yaw_deg > kSideViewYawDeg;
-  }
-  // 绿框（本帧是否检到）中心；没检到时为 NaN，下面按不可用处理
-  cv::Point2f detection_center(std::numeric_limits<float>::quiet_NaN(),
-                               std::numeric_limits<float>::quiet_NaN());
-  const bool has_detection_center = selected != nullptr;
-  if (has_detection_center) {
-    detection_center = cv::Point2f(0.f, 0.f);
-    for (const cv::Point2f& p : selected->armor.corners) detection_center += p;
-    detection_center *= 0.25f;
-  }
-
-  // 把一组四边形角点整体平移（侧面对齐用）
-  const auto shiftQuad = [](const std::array<cv::Point2f, 4>& quad, cv::Point2f delta) {
-    std::array<cv::Point2f, 4> out{};
-    for (int i = 0; i < 4; ++i) out[i] = quad[i] + delta;
-    return out;
+  // 画框用的板（旋转模式是选板策略选中的那块；平移模式就是被跟踪的板）
+  struct PlateView {
+    bool valid = false;
+    Eigen::Vector3d position_world = Eigen::Vector3d::Zero();
+    Eigen::Vector3d velocity_world = Eigen::Vector3d::Zero();
+    double yaw = 0.0;
   };
-  // 把相机系下的单个 3D 点投影到像素（用于求 EKF 板中心的图像位置）
+
+  PlateView box_view;   // 当前时刻
+  PlateView pred_view;  // t + n
+  if (has_model && state.model == TrackModel::kSpin) {
+    const int slot = std::max(0, std::min(3, state.aim_slot));
+    box_view.valid = true;
+    box_view.position_world = state.spin.platePosition(slot);
+    box_view.velocity_world = state.spin.plateVelocity(slot);
+    box_view.yaw = state.spin.plateAngle(slot);
+
+    const double theta_pred = state.spin.theta() + state.spin.omega() * kPredictionHorizonSec;
+    const Eigen::Vector3d center_pred =
+        state.spin.center() + state.spin.velocity() * kPredictionHorizonSec;
+    pred_view.valid = true;
+    pred_view.yaw = SpinEkf::plateAngle(theta_pred, slot);
+    pred_view.position_world = center_pred + state.spin.radius() * SpinEkf::unit(pred_view.yaw);
+    pred_view.velocity_world = state.spin.plateVelocity(slot);
+  } else if (has_model) {
+    box_view.valid = true;
+    box_view.position_world = state.plate.position();
+    box_view.velocity_world = state.plate.velocity();
+    box_view.yaw = state.plate_yaw;
+
+    pred_view.valid = true;
+    pred_view.position_world =
+        state.plate.position() + state.plate.velocity() * kPredictionHorizonSec;
+    pred_view.yaw = state.plate_yaw + state.omega_obs * kPredictionHorizonSec;
+    pred_view.velocity_world = state.plate.velocity();
+  }
+
+  // ---------------- 8. 投影与画框基准备份 ----------------
+  const auto toCamera = [&](const Eigen::Vector3d& p_world) {
+    return extrinsic.gimbalToCamera(imu_q.inverse() * p_world);
+  };
   const auto projectPointPx = [&calibration](const Eigen::Vector3d& t_camera) {
     const cv::Vec3d rvec0(0.0, 0.0, 0.0);
     const cv::Vec3d tvec(t_camera.x(), t_camera.y(), t_camera.z());
@@ -1311,33 +2138,57 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
     }
     return px[0];
   };
-  // EKF 估计的板中心在图像上的投影位置（侧面视角对齐的参照点）
+
+  // 绿框（本帧实际检到的那块板）中心；没有检到则为 NaN
+  cv::Point2f detection_center(std::numeric_limits<float>::quiet_NaN(),
+                               std::numeric_limits<float>::quiet_NaN());
+  const bool has_detection_center = selected != nullptr;
+  if (has_detection_center) {
+    detection_center = cv::Point2f(0.f, 0.f);
+    for (const cv::Point2f& p : selected->armor.corners) detection_center += p;
+    detection_center *= 0.25f;
+  }
+
+  // 侧面视角判定：板外法线与相机视线夹角 >45° 视为接近侧面。
+  // 该状态下 EKF 的 3D 中心与检测框（可见面积 2D 中心）会明显错位，
+  // 画框基准改用本帧绿框中心（仅可视化，不改任何滤波数值）。
+  bool side_view = false;
+  double side_yaw_deg = 0.0;
+  if (box_view.valid) {
+    const Eigen::Vector3d normal_world(std::cos(box_view.yaw), std::sin(box_view.yaw), 0.0);
+    const Eigen::Vector3d normal_camera = world_from_camera.transpose() * normal_world;
+    side_yaw_deg =
+        rad2deg(std::atan2(std::abs(normal_camera.x()), std::max(-normal_camera.z(), 1e-6)));
+    side_view = side_yaw_deg > kSideViewYawDeg;
+  }
+
+  // EKF 估计的板中心投影（侧面视角对齐的参照点）
   cv::Point2f ekf_center_px(std::numeric_limits<float>::quiet_NaN(),
                             std::numeric_limits<float>::quiet_NaN());
   bool has_ekf_center_px = false;
-  if (state.ekf.initialized) {
-    const Eigen::Vector3d p_armor_world =
-        state.vehicle_center_model
-            ? TargetEkf::armorPosition(state.ekf.x.head<3>(), state.ekf.x(6),
-                                       state.last_lever_body)
-            : state.ekf.x.head<3>();
-    const Eigen::Vector3d p_camera = extrinsic.gimbalToCamera(imu_q.inverse() * p_armor_world);
-    ekf_center_px = projectPointPx(p_camera);
+  if (box_view.valid) {
+    ekf_center_px = projectPointPx(toCamera(box_view.position_world));
     has_ekf_center_px = std::isfinite(ekf_center_px.x) && std::isfinite(ekf_center_px.y);
   }
-  // 侧面视角对齐的整体像素位移：把 EKF 估计中心挪到本帧绿框中心上。
-  // EKF 黄框与 PRED 橙框都套用同一个位移，因此橙框相对黄框的"预测位移"完全保留。
-  const bool align_to_detection =
-      side_view && has_detection_center && has_ekf_center_px;
+  // 旋转模式下只有"画框的板 == 本帧观测到的板"时才能做像素对齐，
+  // 否则绿框对应的是另一块板，平移没有意义。
+  const bool same_plate_as_detection =
+      state.model == TrackModel::kTranslation || state.last_observed_slot == state.aim_slot;
+  const bool align_to_detection = side_view && has_detection_center && has_ekf_center_px &&
+                                  same_plate_as_detection;
   const cv::Point2f side_shift =
       align_to_detection ? (detection_center - ekf_center_px) : cv::Point2f(0.f, 0.f);
-  // 记录给左下角面板显示（只读，不参与任何计算）
   state.has_side_view_align = align_to_detection;
   state.side_view_yaw_deg = side_yaw_deg;
 
-  // 7a. 用"本帧"的真值结算上一帧刚挂起的预测。
-  // 预测是在 t0 时刻算出的 t0+n 位置，而它到点时（due <= t）当前帧的真值对应的是 t，
-  // 因此只有等到 due 的那个图像帧（本帧）拿到真值后比较，才是"n 毫秒后的预测 vs 真值"。
+  const auto shiftQuad = [](const std::array<cv::Point2f, 4>& quad, cv::Point2f delta) {
+    std::array<cv::Point2f, 4> out{};
+    for (int i = 0; i < 4; ++i) out[i] = quad[i] + delta;
+    return out;
+  };
+
+  // ---------------- 9. 250 ms 预测记录与到点误差 ----------------
+  // 用"本帧"真值结算之前挂起的预测
   if (truth.valid) {
     while (!state.pending_prediction_errors.empty()) {
       const PendingPredictionError pending = state.pending_prediction_errors.front();
@@ -1345,13 +2196,9 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
 
       Eigen::Vector3d truth_center;
       if (!nearestTruthArmor(truth, pending.position_camera, kTruthAssociateGateM, truth_center)) {
-        continue;  // 真值里找不到对应板（可能已被移出视野），跳过
+        continue;
       }
 
-      // 真值装甲节点相对检测关键点中心存在一个固定偏置（见 nearestTruthArmor 的说明），
-      // 若直接用三维距离，预测误差会被这个常数"淹没"。因此这里把误差扣掉偏置：
-      // 用本帧实测观测（同一块板的 PnP 位置）作为偏置的实时估计，
-      // 再比较"预测位置"与"真值位置 + 偏置"。
       Eigen::Vector3d measured_bias = Eigen::Vector3d::Zero();
       bool has_bias = false;
       if (measurement_used && selected != nullptr) {
@@ -1367,7 +2214,6 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
       state.has_prediction_error = true;
       state.prediction_error_mm = (target_point - pending.position_camera).norm() * 1000.0;
 
-      // 像素误差：预测中心与"真值+偏置"都投影到图像上（点投影与 rvec 无关）
       const cv::Vec3d zero_rvec(0.0, 0.0, 0.0);
       const cv::Point3f origin(0.f, 0.f, 0.f);
       std::vector<cv::Point2f> pred_px, target_px;
@@ -1380,16 +2226,15 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
                         calibration.distortion, target_px);
       state.prediction_error_px = static_cast<double>(cv::norm(pred_px[0] - target_px[0]));
 
-      // 平滑：最近 kPredictionErrorWindow 次预测误差的均值，更稳定
       state.prediction_error_history.push_back(state.prediction_error_mm);
       while (state.prediction_error_history.size() > kPredictionErrorWindow) {
         state.prediction_error_history.pop_front();
       }
       double sum = 0.0;
       for (double v : state.prediction_error_history) sum += v;
-      state.prediction_error_avg_mm = sum / static_cast<double>(state.prediction_error_history.size());
+      state.prediction_error_avg_mm =
+          sum / static_cast<double>(state.prediction_error_history.size());
 
-      // 与到点时的实测比较（若本帧也检到了同一块板），作为自洽检查
       if (has_bias && measurement_used && selected != nullptr) {
         state.prediction_error_to_measure_mm =
             (selected->tvec_camera - pending.position_camera).norm() * 1000.0;
@@ -1397,8 +2242,7 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
     }
   }
 
-  if (tracking && state.ekf.initialized && state.has_last_observation) {
-    // 7b. 本帧到点的预测移到"待结算"队列（下一帧拿到 due 时刻真值后计算误差）
+  if (tracking && has_model && state.has_last_observation && pred_view.valid) {
     while (!state.predictions.empty() && state.predictions.front().due <= timestamp) {
       const PredictionRecord record = state.predictions.front();
       state.predictions.pop_front();
@@ -1411,121 +2255,101 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
       }
     }
 
-    // 生成新预测（旋转模型）：
-    //   1) 平移通道匀速外推车体中心：c_pred = c + v * n
-    //   2) 偏航通道匀角速度外推板方位角：psi_pred = psi + omega * n
-    //   3) 再由"车体中心 + 偏航角"反推 250 ms 后同一块板的位置：
-    //        p_armor_pred = c_pred + Rz(psi_pred) * lever
-    //   不要直接外推板中心，否则目标原地旋转时板中心会被线性外推甩到车体外侧。
     PredictionRecord record;
     record.due = timestamp + std::chrono::duration_cast<Clock::duration>(
                                  std::chrono::duration<double>(kPredictionHorizonSec));
-    const Eigen::Vector3d c_pred =
-        state.ekf.x.head<3>() + state.ekf.x.segment<3>(3) * kPredictionHorizonSec;
-    double psi_pred = state.ekf.x(6) + state.ekf.x(7) * kPredictionHorizonSec;
-    record.center_world = c_pred;
-    // 板中心模式：状态量 c 就是板中心，预测直接 c + v*n，lever 置零；
-    // 偏航角只按 omega_obs 外推用于重建板姿态（目标基本不转时框不会歪）。
-    // 车体中心模式：c 是车体中心，板位由 c_pred + Rz(psi_pred)*lever 反推，
-    // 目标原地旋转时框沿圆周推进，不会甩到车体外侧。
-    Eigen::Vector3d lever_pred = Eigen::Vector3d::Zero();
-    if (state.vehicle_center_model) {
-      lever_pred = state.last_lever_body;
-    } else {
-      psi_pred = state.ekf.x(6) + state.omega_obs * kPredictionHorizonSec;
-    }
-    record.yaw = psi_pred;
-    record.position_world = TargetEkf::armorPosition(c_pred, psi_pred, lever_pred);
-    record.position_camera = extrinsic.gimbalToCamera(imu_q.inverse() * record.position_world);
-    // ---------------- 预测时刻的板姿态：按预测 Yaw 重新生成标准 3D 模型 ----------------
-    // 不要直接把上一帧的 rvec 套用到预测位置：那个旋转对应的是"上一帧的板姿态"，
-    // 目标平移/旋转后，板在相机中的透视朝向已经变了，硬套会把框拉长、压扁。
-    //
-    // 正确做法：由预测偏航角 psi_pred 重建一个"标准装甲板"的 3D 姿态：
-    //   - 板外法线方向 = Rz(psi_pred) * (1,0,0)（psi 就是板法线方位角）
-    //   - 板面竖直：板坐标系 y 轴朝下（世界 -z）
-    //   - 由右手系得到板坐标系 x 轴，组成 R_b2w，再换算到相机系投影
-    // 这样框的长宽比恒为真实板尺寸，透视只由预测位置/姿态决定，不会被拉变形。
-    const Eigen::Matrix3d R_b2w = plateWorldRotationFromYaw(psi_pred);
-    const Eigen::Matrix3d R_b2c = world_from_camera.transpose() * R_b2w;
-    record.rvec = rotationToRvec(R_b2c);
+    record.position_world = pred_view.position_world;
+    record.position_camera = toCamera(pred_view.position_world);
+    record.yaw = pred_view.yaw;
+    // 由预测板方位角重建标准板姿态
+    const Eigen::Matrix3d R_b2w = plateWorldRotationFromYaw(pred_view.yaw);
+    record.rvec = rotationToRvec(world_from_camera.transpose() * R_b2w);
     record.half_w = state.last_half_w;
     record.half_h = state.last_half_h;
-
     state.predictions.push_back(record);
     while (state.predictions.size() > kMaxPendingPredictions) state.predictions.pop_front();
 
-    // 预测框：用"按预测 Yaw 重建的板姿态"与"反推出来的板中心"投影
-    state.has_predicted_box = false;
-    state.prediction_valid = false;
-    if (!state.suppress_prediction_box) {
+    // 预测框：投影预测板心 + 预测姿态
+    if (!pred_view.position_world.allFinite() || !std::isfinite(pred_view.yaw)) {
+      state.prediction_valid = false;
+    } else {
       state.predicted_box = projectPlate(record.rvec, record.position_camera, state.last_half_w,
                                          state.last_half_h, calibration);
-      // 形状/长宽比对齐绿框：投影只负责给出框中心（预测板中心），
-      // 尺寸与倾角直接沿用当前检测框，保证与画面里的装甲板尺寸一致。
-      if (state.has_last_observation) {
-        state.predicted_box =
-            matchReferenceShape(state.predicted_box, state.last_armor.corners);
+      if (state.has_last_observation && same_plate_as_detection) {
+        state.predicted_box = matchReferenceShape(state.predicted_box, state.last_armor.corners);
       }
-      // 侧面视角：整体平移到绿框中心（黄框、橙框用同一个位移，预测位移不变）
       if (align_to_detection) {
         state.predicted_box = shiftQuad(state.predicted_box, side_shift);
       }
       state.has_predicted_box = true;
       state.prediction_valid = true;
     }
-    state.suppress_prediction_box = false;
   } else {
-    // 不跟踪时清空预测队列，避免下次锁定拿旧记录去比对
     state.predictions.clear();
     state.pending_prediction_errors.clear();
-    state.suppress_prediction_box = false;
   }
 
-  // EKF 估计框（黄色）：把滤波后的"车体中心 + 偏航角"反推成板位置，再投影回图像。
-  // 注意这里同样不能直接用状态里的位置当作板中心。
-  if (state.ekf.initialized && plate_orientation_consistent) {
-    // 板中心模式：状态量 c 即板中心；车体中心模式：由 c + Rz(psi)*lever 反推板中心。
-    const Eigen::Vector3d p_armor_world =
-        state.vehicle_center_model
-            ? TargetEkf::armorPosition(state.ekf.x.head<3>(), state.ekf.x(6),
-                                       state.last_lever_body)
-            : state.ekf.x.head<3>();
-    const Eigen::Vector3d p_camera = extrinsic.gimbalToCamera(imu_q.inverse() * p_armor_world);
-    // 与预测框保持一致：姿态也由当前偏航状态重建标准 3D 板模型，而不是套用观测 rvec，
-    // 这样两个框的形状都由真实板尺寸决定，不会因为观测角点的透视差异而形状不一致。
-    const Eigen::Matrix3d R_b2w_est = plateWorldRotationFromYaw(state.ekf.x(6));
-    const cv::Vec3d rvec_est = rotationToRvec(world_from_camera.transpose() * R_b2w_est);
+  // ---------------- 10. EKF 估计框（黄色） ----------------
+  if (has_model && state.has_last_observation && box_view.valid) {
+    const Eigen::Vector3d p_camera = toCamera(box_view.position_world);
+    const Eigen::Matrix3d R_b2w = plateWorldRotationFromYaw(box_view.yaw);
+    const cv::Vec3d rvec_est = rotationToRvec(world_from_camera.transpose() * R_b2w);
     state.estimated_box =
         projectPlate(rvec_est, p_camera, state.last_half_w, state.last_half_h, calibration);
-    // 与绿框同形状：投影只给出框中心（EKF 估计的板中心），尺寸/倾角沿用检测框。
-    if (state.has_last_observation) {
+    if (same_plate_as_detection) {
       state.estimated_box = matchReferenceShape(state.estimated_box, state.last_armor.corners);
     }
-    // 侧面视角：整体平移到绿框中心（与橙框共用同一个位移，保证两框相对位置不变）
     if (align_to_detection) {
       state.estimated_box = shiftQuad(state.estimated_box, side_shift);
     }
     state.has_estimated_box = true;
   }
 
-  // ---------------- 8. 控制台摘要（每帧不做，避免刷屏拖慢演示） ----------------
+  // ---------------- 11. 旋转靶可视化：车体中心 + 四块板在命中时刻的位置 ----------------
+  if (state.model == TrackModel::kSpin && state.spin.initialized) {
+    const cv::Point2f center_px = projectPointPx(toCamera(state.spin.center()));
+    if (std::isfinite(center_px.x) && std::isfinite(center_px.y)) {
+      state.vehicle_center_px = center_px;
+      state.has_vehicle_center_px = true;
+    }
+    const double theta_hit = state.spin.theta() + state.spin.omega() * kPredictionHorizonSec;
+    const Eigen::Vector3d center_hit =
+        state.spin.center() + state.spin.velocity() * kPredictionHorizonSec;
+    for (int slot = 0; slot < 4; ++slot) {
+      const double angle = SpinEkf::plateAngle(theta_hit, slot);
+      const Eigen::Vector3d position = center_hit + state.spin.radius() * SpinEkf::unit(angle);
+      state.spin_plate_px[static_cast<std::size_t>(slot)] = projectPointPx(toCamera(position));
+    }
+  }
+
+  // ---------------- 12. 控制台摘要 ----------------
   if (state.phase != phase_before) {
-    std::fprintf(stderr, "[lesson04] state %s -> %s (class=%d)\n", phaseName(phase_before),
-                 phaseName(state.phase), state.locked_class_id);
-    state.has_log_time = false;
+    std::fprintf(stderr, "[lesson04] state %s -> %s (class=%d model=%s%s)\n",
+                 phaseName(phase_before), phaseName(state.phase), state.locked_class_id,
+                 modelName(state.model), board_switch ? " switch" : "");
   }
   const double since_log =
       state.has_log_time ? std::chrono::duration<double>(timestamp - state.last_log_time).count()
                          : 1e9;
   if (state.has_log_time && since_log >= 1.0) {
-    std::fprintf(stderr,
-                 "[lesson04] %s range=%.3fm v=%.2f m/s pnp_3d=%.1fmm pnp_range=%+.1fmm "
-                 "pred=%.1fmm\n",
-                 phaseName(state.phase), state.ekf.x.head<3>().norm(),
-                 state.ekf.x.segment<3>(3).norm(), state.has_pnp_error ? state.pnp_error_mm : -1.0,
-                 state.has_pnp_error ? state.pnp_range_error_mm : 0.0,
-                 state.has_prediction_error ? state.prediction_error_mm : -1.0);
+    if (state.model == TrackModel::kSpin) {
+      std::fprintf(stderr,
+                   "[lesson04] %s spin c=(%.2f %.2f %.2f) v=%.2f r=%.3f theta=%+.2f "
+                   "omega=%+.2f aim=%d%s facing=%.2f pnp=%.1fmm pred=%.1fmm\n",
+                   phaseName(state.phase), state.spin.center().x(), state.spin.center().y(),
+                   state.spin.center().z(), state.spin.velocity().norm(), state.spin.radius(),
+                   state.spin.theta(), state.spin.omega(), state.aim_slot,
+                   state.aim_center ? "(center)" : "", state.aim_facing,
+                   state.has_pnp_error ? state.pnp_error_mm : -1.0,
+                   state.has_prediction_error ? state.prediction_error_mm : -1.0);
+    } else {
+      std::fprintf(stderr,
+                   "[lesson04] %s plate range=%.3fm v=%.2f m/s omega=%+.2f pnp=%.1fmm pred=%.1fmm\n",
+                   phaseName(state.phase), state.plate.position().norm(),
+                   state.plate.velocity().norm(), state.omega_obs,
+                   state.has_pnp_error ? state.pnp_error_mm : -1.0,
+                   state.has_prediction_error ? state.prediction_error_mm : -1.0);
+    }
     state.last_log_time = timestamp;
   }
   if (!state.has_log_time) {
@@ -1533,22 +2357,44 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
     state.has_log_time = true;
   }
 
-  // ---------------- 9. 输出 ----------------
-  if (!tracking || !state.ekf.initialized) return std::nullopt;
+  // ---------------- 13. 输出 ----------------
+  if (!tracking || !has_model) return std::nullopt;
 
   Target target;
-  // 对第五讲（瞄准）而言，需要打的是"装甲板中心"而不是"车体中心"：
-  // 板中心模式下状态量 c 就是板中心；车体中心模式下用 c + Rz(psi)*lever 反推。
-  target.position =
-      state.vehicle_center_model
-          ? TargetEkf::armorPosition(state.ekf.x.head<3>(), state.ekf.x(6),
-                                     state.last_lever_body)
-          : state.ekf.x.head<3>();
-  // 速度取车体平移速度；旋转带来的切向速度在短飞行时间内由瞄准时刻的位置补偿即可。
-  target.velocity = state.ekf.x.segment<3>(3);
+  // TEMP_LOST 时位置由模型外推；第五讲可以继续跟随，但会限制盲射时间。
+  target.predicted = state.phase == TrackPhase::kTempLost;
+  if (state.model == TrackModel::kSpin) {
+    if (state.aim_center) {
+      // 旋转过快 / 没有可正面命中的板：先瞄准旋转中心，等下一块板转入。
+      target.position = state.spin.center();
+      target.velocity = state.spin.velocity();
+      target.centered = true;
+    } else {
+      const int slot = std::max(0, std::min(3, state.aim_slot));
+      target.position = state.spin.platePosition(slot);
+      // 带上切向速度：第五讲做线性提前量时旋转靶才不会少算一个圆周位移。
+      target.velocity = state.spin.plateVelocity(slot);
+    }
+  } else {
+    target.position = state.plate.position();
+    target.velocity = state.plate.velocity();
+  }
   if (!target.position.allFinite() || !target.velocity.allFinite()) {
     resetLock(state);
     return std::nullopt;
+  }
+  if (debugEnabled()) {
+    static int output_debug_counter = 0;
+    if (++output_debug_counter % 10 == 0) {
+      std::fprintf(stderr,
+                   "[dbg] out st=%.6f pos=(%+.4f %+.4f %+.4f) vel=(%+.4f %+.4f %+.4f) "
+                   "model=%s phase=%s pred=%d\n",
+                   std::chrono::duration<double>(timestamp.time_since_epoch()).count(),
+                   target.position.x(), target.position.y(), target.position.z(),
+                   target.velocity.x(), target.velocity.y(), target.velocity.z(),
+                   modelName(state.model), phaseName(state.phase),
+                   static_cast<int>(target.predicted));
+    }
   }
   return target;
 }
@@ -1559,7 +2405,7 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
 void lesson04_draw_tracking(cv::Mat& image, const TrackingState& state) {
   if (image.empty()) return;
 
-  // 框：黄 = EKF 当前估计，橙 = 250 ms 后预测
+  // 框：黄 = 当前估计，橙 = 250 ms 后预测
   if (state.has_estimated_box) {
     drawQuad(image, state.estimated_box, kColorEstimated, "EKF");
   }
@@ -1567,29 +2413,59 @@ void lesson04_draw_tracking(cv::Mat& image, const TrackingState& state) {
     drawQuad(image, state.predicted_box, kColorPredicted, "PRED 250ms");
   }
 
+  // 旋转靶：车体中心 + 命中时刻四块板的预测位置，直接展示"预测各板位置并选板"
+  if (state.model == TrackModel::kSpin && state.has_vehicle_center_px) {
+    const cv::Point& c = cv::Point(static_cast<int>(std::lround(state.vehicle_center_px.x)),
+                                  static_cast<int>(std::lround(state.vehicle_center_px.y)));
+    cv::circle(image, c, 6, kColorVehicle, 1, cv::LINE_AA);
+    cv::line(image, cv::Point(c.x - 9, c.y), cv::Point(c.x + 9, c.y), kColorVehicle, 1,
+             cv::LINE_AA);
+    cv::line(image, cv::Point(c.x, c.y - 9), cv::Point(c.x, c.y + 9), kColorVehicle, 1,
+             cv::LINE_AA);
+    cv::putText(image, "C", cv::Point(c.x + 10, c.y - 8), cv::FONT_HERSHEY_SIMPLEX, 0.45,
+                kColorVehicle, 1, cv::LINE_AA);
+
+    for (int slot = 0; slot < state.spin_plate_count && slot < 4; ++slot) {
+      const cv::Point2f& p = state.spin_plate_px[static_cast<std::size_t>(slot)];
+      if (!std::isfinite(p.x) || !std::isfinite(p.y)) continue;
+      const bool aim = (slot == state.aim_slot) && !state.aim_center;
+      const cv::Scalar& color = aim ? kColorAim : kColorVehicle;
+      const cv::Point pt(static_cast<int>(std::lround(p.x)), static_cast<int>(std::lround(p.y)));
+      cv::circle(image, pt, aim ? 5 : 3, color, aim ? 2 : 1, cv::LINE_AA);
+      char label[16];
+      std::snprintf(label, sizeof(label), "%d", slot);
+      cv::putText(image, label, cv::Point(pt.x + 5, pt.y - 4), cv::FONT_HERSHEY_SIMPLEX, 0.4,
+                  color, 1, cv::LINE_AA);
+    }
+  }
+
   // 左下角信息面板
-  char line0[128];
+  char line0[160];
   char line1[160];
   char line2[160];
   char line3[160];
   char line4[160];
 
-  // MODEL 告诉演示者当前用的是哪种状态基准：
-  //   plate      = 板中心模型（常态平移，框直接咬住检测到的装甲板中心）
-  //   vehicle    = 车体中心模型（旋转换板态，板位由车体中心 + 偏航角反推）
-  // VIEW 显示当前画框基准：front = EKF 3D 投影点；side = 已对齐到检测框中心。
   const bool side_view = state.has_side_view_align;
   const double side_view_deg = state.side_view_yaw_deg;
   std::snprintf(line0, sizeof(line0), "STATE %s   MODEL %s   VIEW %s %.0fdeg   n=%dms",
-                phaseName(state.phase), state.vehicle_center_model ? "vehicle" : "plate",
-                side_view ? "side" : "front", side_view_deg,
-                static_cast<int>(kPredictionHorizonSec * 1000.0));
+                phaseName(state.phase), modelName(state.model), side_view ? "side" : "front",
+                side_view_deg, static_cast<int>(kPredictionHorizonSec * 1000.0));
 
-  if (state.ekf.initialized) {
-    std::snprintf(line1, sizeof(line1), "EKF pos(m) x=%+.3f y=%+.3f z=%+.3f",
-                  state.ekf.x(0), state.ekf.x(1), state.ekf.x(2));
-    std::snprintf(line2, sizeof(line2), "EKF vel(m/s) vx=%+.3f vy=%+.3f vz=%+.3f",
-                  state.ekf.x(3), state.ekf.x(4), state.ekf.x(5));
+  if (state.model == TrackModel::kSpin && state.spin.initialized) {
+    std::snprintf(line1, sizeof(line1), "SPIN center(m) x=%+.3f y=%+.3f z=%+.3f   r=%.3fm",
+                  state.spin.center().x(), state.spin.center().y(), state.spin.center().z(),
+                  state.spin.radius());
+    std::snprintf(line2, sizeof(line2), "v=%+.2fm/s omega=%+.2frad/s theta=%+.2f   AIM slot=%d%s",
+                  state.spin.velocity().norm(), state.spin.omega(), state.spin.theta(),
+                  state.aim_slot, state.aim_center ? " CENTER" : "");
+  } else if (state.plate.initialized) {
+    std::snprintf(line1, sizeof(line1), "EKF plate pos(m) x=%+.3f y=%+.3f z=%+.3f",
+                  state.plate.position().x(), state.plate.position().y(),
+                  state.plate.position().z());
+    std::snprintf(line2, sizeof(line2), "EKF plate vel vx=%+.3f vy=%+.3f vz=%+.3f  omega=%+.2f",
+                  state.plate.velocity().x(), state.plate.velocity().y(),
+                  state.plate.velocity().z(), state.omega_obs);
   } else {
     std::snprintf(line1, sizeof(line1), "EKF pos(m) --");
     std::snprintf(line2, sizeof(line2), "EKF vel(m/s) --");
@@ -1603,8 +2479,6 @@ void lesson04_draw_tracking(cv::Mat& image, const TrackingState& state) {
   }
 
   if (state.has_prediction_error) {
-    // 第一项：扣掉真值节点固定偏置后的预测误差（主指标）
-    // 第二项：预测位置与"到点时刻实测位置"的差（不含任何真值口径问题，自洽检查）
     if (state.prediction_error_to_measure_mm > 0.0) {
       std::snprintf(line4, sizeof(line4), "PRED250 err=%.1fmm(%.1fpx) avg=%.1fmm vs_meas=%.1fmm",
                     state.prediction_error_mm, state.prediction_error_px,
@@ -1623,8 +2497,6 @@ void lesson04_draw_tracking(cv::Mat& image, const TrackingState& state) {
   const int top = std::max(image.rows - panel_height - kPanelMarginPx, 0);
   const cv::Rect panel(0, top, image.cols, image.rows - top);
 
-  // 半透明黑底，保证白字在亮场上也能看清。
-  // 只对面板区域做副本混合，避免每帧拷贝整张图像。
   cv::Mat panel_roi = image(panel);
   cv::Mat panel_overlay = panel_roi.clone();
   panel_overlay.setTo(cv::Scalar(0, 0, 0));

@@ -47,6 +47,17 @@ struct SensorData {
   GroundTruth ground_truth;   // /tf 真值，可能无效
 };
 
+// 云台当前姿态（来自 /vision_receive_data 的反馈）。
+// yaw 是世界系绝对偏航角；pitch 是枪管相对水平面的仰角（抬头为正）。
+// 仿真反馈里的 pitch 是云台本体的协议俯仰角，水平时固定为 25°（装配仰角），
+// IO 层负责换算成这里的仰角。
+struct GimbalState {
+  bool valid = false;
+  TimePoint timestamp{};  // 该反馈对应的时刻
+  double yaw = 0.0;       // rad，世界系
+  double pitch = 0.0;     // rad，枪管仰角，抬头为正
+};
+
 // 第三讲输出：一块装甲板的图像观测。
 struct Armor {
   std::array<cv::Point2f, 4> corners{};  // 左上、右上、右下、左下
@@ -59,6 +70,12 @@ struct Armor {
 struct Target {
   Eigen::Vector3d position = Eigen::Vector3d::Zero();  // m，IMU稳定系中相对云台原点的目标向量
   Eigen::Vector3d velocity = Eigen::Vector3d::Zero();  // m/s，同一坐标系
+  // 本帧没有直接观测，position 由跟踪模型外推得到（TEMP_LOST）。
+  // 第五讲据此决定是否继续盲射；短暂遮挡时仍然保持云台预测。
+  bool predicted = false;
+  // 旋转靶太快 / 没有可命中板时，第四讲输出的是旋转中心而不是某块板；
+  // 此时云台可以跟中心等待，但不应开火。
+  bool centered = false;
 };
 
 // 第五讲输出：绝对角使用 rad，IO 边界统一转换单位和方向。

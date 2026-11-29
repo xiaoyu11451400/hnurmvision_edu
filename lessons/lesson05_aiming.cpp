@@ -1,22 +1,866 @@
 #include "lessons.hpp"
 
+#include <opencv2/imgproc.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+
 namespace training {
-// 第五讲：弹道解算
-//
-// 输入格式：
-//   target       : const Target&；position 单位 m，velocity 单位 m/s，二者均采用
-//                  第四讲规定的 x 向前、y 向左、z 向上坐标系。
-//   timestamp    : TimePoint，target 对应的图像时刻，用于计算预测时间。
-//   bullet_speed : double，弹丸初速度，单位 m/s，必须为有限正数。
-// 输出格式：
-//   Command：
-//   - control : true 表示请求云台跟随；无法产生安全解时必须为 false；
-//   - shoot   : true 表示请求发射，最终仍受 IO 层 allow_fire 和有效性门控；
-//   - yaw     : 世界/IMU 参考系下的绝对偏航角，单位 rad；
-//   - pitch   : 世界/IMU 参考系下的绝对俯仰角，单位 rad。
-// 验收：仿真器完成静止靶、平移靶任务。
-Command lesson05_aiming(const Target& target, TimePoint timestamp, double bullet_speed) {
-  (void)target; (void)timestamp; (void)bullet_speed;
-  return Command{};
+namespace {
+
+// ---------------------------------------------------------------------------
+//  时间 / 角度工具
+// ---------------------------------------------------------------------------
+double secondsBetween(TimePoint later, TimePoint earlier) {
+  return std::chrono::duration<double>(later - earlier).count();
 }
+
+double wrapPi(double angle) { return std::atan2(std::sin(angle), std::cos(angle)); }
+
+double ema(double& value, double sample, double alpha) {
+  value += alpha * (sample - value);
+  return value;
+}
+
+// ---------------------------------------------------------------------------
+//  弹道模型
+// ---------------------------------------------------------------------------
+BallisticSolution solveBallisticVacuum(double v0, double d, double h, double g,
+                                       double max_flight_time) {
+  BallisticSolution out;
+  out.distance = d;
+  out.height = h;
+  out.drag_used = false;
+  if (!(v0 > 0.0) || !(d > 0.0) || !std::isfinite(v0) || !std::isfinite(d) ||
+      !std::isfinite(h) || !std::isfinite(g) || g <= 0.0) {
+    return out;
+  }
+
+  // 水平：d = v0·cosθ·t，竖直：h = v0·sinθ·t − ½gt²
+  // 消去 t 得 a·tan²θ − d·tanθ + (a+h) = 0，a = g·d²/(2v0²)。
+  // 取低伸解（飞行时间短的解）。
+  const double a = 0.5 * g * d * d / (v0 * v0);
+  double tan_theta = 0.0;
+  if (a < 1e-12) {
+    tan_theta = h / d;
+  } else {
+    const double discriminant = d * d - 4.0 * a * (a + h);
+    if (discriminant < 0.0) return out;  // 弹速不足/目标太高，打不到
+    // 低伸根的数值稳定写法：2(a+h) / (d + sqrt(...))
+    tan_theta = 2.0 * (a + h) / (d + std::sqrt(discriminant));
+  }
+  if (!std::isfinite(tan_theta)) return out;
+
+  const double theta = std::atan(tan_theta);
+  const double cos_theta = std::cos(theta);
+  if (cos_theta <= 1e-6) return out;
+  const double tf = d / (v0 * cos_theta);
+  if (!std::isfinite(tf) || tf <= 0.0 || tf > max_flight_time) return out;
+
+  out.pitch = theta;
+  out.flight_time = tf;
+  out.solvable = true;
+  return out;
+}
+
+// 二次阻力模型：a = g_vec − k·|v|·v，k = ½ρCdA/m。
+// 没有解析解，用 RK4 积分到 x = d，再对仰角二分（从低伸分支找第一个根）。
+struct DragState {
+  double x = 0.0;
+  double y = 0.0;
+  double vx = 0.0;
+  double vy = 0.0;
+};
+
+DragState dragDerivative(const DragState& s, double g, double k) {
+  const double speed = std::hypot(s.vx, s.vy);
+  DragState out;
+  out.x = s.vx;
+  out.y = s.vy;
+  out.vx = -k * speed * s.vx;
+  out.vy = -g - k * speed * s.vy;
+  return out;
+}
+
+DragState dragStep(const DragState& s, double g, double k, double h) {
+  const DragState k1 = dragDerivative(s, g, k);
+  DragState s2{s.x + 0.5 * h * k1.x, s.y + 0.5 * h * k1.y, s.vx + 0.5 * h * k1.vx,
+               s.vy + 0.5 * h * k1.vy};
+  const DragState k2 = dragDerivative(s2, g, k);
+  DragState s3{s.x + 0.5 * h * k2.x, s.y + 0.5 * h * k2.y, s.vx + 0.5 * h * k2.vx,
+               s.vy + 0.5 * h * k2.vy};
+  const DragState k3 = dragDerivative(s3, g, k);
+  DragState s4{s.x + h * k3.x, s.y + h * k3.y, s.vx + h * k3.vx, s.vy + h * k3.vy};
+  const DragState k4 = dragDerivative(s4, g, k);
+
+  DragState out;
+  out.x = s.x + h / 6.0 * (k1.x + 2.0 * k2.x + 2.0 * k3.x + k4.x);
+  out.y = s.y + h / 6.0 * (k1.y + 2.0 * k2.y + 2.0 * k3.y + k4.y);
+  out.vx = s.vx + h / 6.0 * (k1.vx + 2.0 * k2.vx + 2.0 * k3.vx + k4.vx);
+  out.vy = s.vy + h / 6.0 * (k1.vy + 2.0 * k2.vy + 2.0 * k3.vy + k4.vy);
+  return out;
+}
+
+// 返回子弹到达 x = d 时的 y 和飞行时间。射程不够时返回 false。
+bool dragImpact(double v0, double theta, double g, double k, double d, double max_time,
+                double step, double& y_at_d, double& time_at_d) {
+  if (d <= 0.0 || !std::isfinite(d)) return false;
+  const double h = std::clamp(step, 1e-4, 0.02);
+  DragState s{0.0, 0.0, v0 * std::cos(theta), v0 * std::sin(theta)};
+  double t = 0.0;
+  while (t < max_time) {
+    const double dt = std::min(h, max_time - t);
+    const DragState next = dragStep(s, g, k, dt);
+    if (next.x >= d) {
+      const double span = std::max(next.x - s.x, 1e-12);
+      const double frac = std::clamp((d - s.x) / span, 0.0, 1.0);
+      y_at_d = s.y + frac * (next.y - s.y);
+      time_at_d = t + frac * dt;
+      return std::isfinite(y_at_d) && std::isfinite(time_at_d);
+    }
+    s = next;
+    t += dt;
+  }
+  return false;
+}
+
+BallisticSolution solveBallisticDrag(double v0, double d, double h, const BallisticParams& p) {
+  BallisticSolution out;
+  out.distance = d;
+  out.height = h;
+  out.drag_used = true;
+  if (!(v0 > 0.0) || !(d > 0.0) || !std::isfinite(v0) || !std::isfinite(d) ||
+      !std::isfinite(h) || p.gravity <= 0.0 || p.drag_k < 0.0) {
+    return out;
+  }
+
+  // 在 [-80°, 80°] 上扫描，找仰角从"打低"到"打高"的第一个穿越点，
+  // 即低伸弹道；高伸解虽然也可能存在，但不适合火控。
+  const double kDeg = kPi / 180.0;
+  constexpr int kScanSteps = 80;
+  constexpr double kScanMinDeg = -80.0;
+  constexpr double kScanMaxDeg = 80.0;
+
+  double lower = 0.0;
+  double upper = 0.0;
+  double previous_theta = 0.0;
+  double previous_error = 0.0;
+  bool have_previous = false;
+  bool bracketed = false;
+
+  for (int i = 0; i <= kScanSteps; ++i) {
+    const double theta =
+        (kScanMinDeg + (kScanMaxDeg - kScanMinDeg) * i / kScanSteps) * kDeg;
+    double y = 0.0;
+    double t = 0.0;
+    if (!dragImpact(v0, theta, p.gravity, p.drag_k, d, p.max_flight_time,
+                    p.integration_step, y, t)) {
+      have_previous = false;  // 这个仰角射程不够
+      continue;
+    }
+    const double error = y - h;
+    if (have_previous && previous_error < 0.0 && error >= 0.0) {
+      lower = previous_theta;
+      upper = theta;
+      bracketed = true;
+      break;
+    }
+    previous_theta = theta;
+    previous_error = error;
+    have_previous = true;
+  }
+  if (!bracketed) return out;
+
+  for (int i = 0; i < 32 && upper - lower > 1e-6; ++i) {
+    const double mid = 0.5 * (lower + upper);
+    double y = 0.0;
+    double t = 0.0;
+    if (!dragImpact(v0, mid, p.gravity, p.drag_k, d, p.max_flight_time,
+                    p.integration_step, y, t)) {
+      return out;
+    }
+    if (y - h < 0.0) {
+      lower = mid;
+    } else {
+      upper = mid;
+    }
+  }
+
+  const double theta = 0.5 * (lower + upper);
+  double y = 0.0;
+  double t = 0.0;
+  if (!dragImpact(v0, theta, p.gravity, p.drag_k, d, p.max_flight_time,
+                  p.integration_step, y, t)) {
+    return out;
+  }
+  if (!std::isfinite(t) || t <= 0.0 || t > p.max_flight_time) return out;
+  out.pitch = theta;
+  out.flight_time = t;
+  out.solvable = true;
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+//  门控参数
+// ---------------------------------------------------------------------------
+constexpr double kFireAlignRad = 0.35 * kPi / 180.0;  // 开火所需的云台对准误差
+constexpr double kCoastMaxSec = 0.45;                 // 丢靶后最多继续外推多久
+constexpr double kShootMaxTargetAgeSec = 0.35;        // 超过这个年龄不盲射
+// 注：这是"图像年龄"，已经由上面的外推补偿；阈值只用于防止拿几帧前的旧状态乱打。
+constexpr double kReacquireGapSec = 0.20;             // 判定"重新捕获"的最短间隔
+constexpr double kReacquireJumpM = 0.70;              // 重新捕获时允许的位置跳变
+constexpr double kReacquireConsistencyM = 0.30;       // 连续两帧候选的一致性
+constexpr double kPendingWindowSec = 0.25;
+constexpr int kReacquireConfirmFrames = 2;
+constexpr double kFireDelaySec = 0.0;                 // 仿真无电控/摩擦轮发弹延时
+// 链路里无法直接测到的那一段（仿真图像 GPU 回读/发布、DDS 排队、控制线程取结果）
+// 的标定补偿。实车文档里也是把这类延迟合成一个调试参数（约 15 ms）。
+// 仿真用 LESSON05_LEAD_MS 在线扫描，最终值再写回这里。
+double extraLeadLatencySec() {
+  static const double value = [] {
+    const char* text = std::getenv("LESSON05_LEAD_MS");
+    return text != nullptr ? std::atof(text) * 0.001 : 0.030;
+  }();
+  return value;
+}
+constexpr double kMaxCommLatencySec = 0.02;           // 通信延迟估计的限幅
+constexpr double kMaxCommandSlewRadps = 4.0;          // 略高于云台 2.5 rad/s 限速
+constexpr double kMinForwardM = 0.10;
+constexpr double kMinElevationRad = -0.35;
+constexpr double kMaxElevationRad = 0.90;
+constexpr int kFixpointMaxIterations = 8;
+constexpr double kFixpointToleranceSec = 0.001;       // 1 ms
+constexpr double kLatencyEmaAlpha = 0.1;
+constexpr double kSpeedEmaTau = 0.25;                 // 弹速平滑时间常数 s
+constexpr double kSpeedOutlierMps = 1.5;              // 超过视为野值
+constexpr double kSpeedCandidateHoldSec = 0.25;       // 新弹速持续多久才采纳
+
+// 短时运动模型（二次拟合）参数。窗口取 0.6 s（约 12 帧）以平均 PnP 的横向噪声；
+// 加速度只取拟合值的一半并限幅——二次项对位置噪声最敏感，宁可少补也不可过冲。
+constexpr std::size_t kMotionMaxSamples = 16;
+constexpr double kMotionWindowSec = 0.60;
+constexpr double kMotionMinSpanSec = 0.30;
+constexpr std::size_t kMotionMinSamples = 5;
+constexpr double kMotionMaxResidualM = 0.050;
+constexpr double kMotionResetSpeedMps = 1.2;          // 跳变检测：允许的目标速度
+constexpr double kMotionResetMarginM = 0.06;
+constexpr double kMotionAccelUseThreshold = 0.40;     // 小于这个加速度视为噪声
+constexpr double kMotionAccelDamping = 0.5;
+constexpr double kMotionMaxAccelMps2 = 1.5;
+constexpr double kMotionMaxVelocityErrorMps = 0.45;
+// 小于这个速度按静止处理：静止靶的 EKF 速度本身有几厘米/秒的噪声，
+// 外推 0.3 s 会变成好几厘米的横向偏差。
+constexpr double kVelocityDeadbandMps = 0.20;
+
+// 用最近 0.6 s 的直接观测拟合 p(τ) = p0 + v·τ + ½a·τ²。
+// 只做匀速外推时，横向靶在换向附近会少算几厘米提前量；二次项补上这一块。
+void updateMotionModel(AimState& state, const Target& target, TimePoint target_time,
+                       bool direct) {
+  if (!direct) {
+    if (!state.has_motion) {
+      state.has_motion = true;
+      state.motion_time = target_time;
+      state.motion_position = target.position;
+      state.motion_velocity = target.velocity;
+      state.motion_acceleration.setZero();
+    }
+    return;
+  }
+
+  auto& samples = state.motion_samples;
+  if (!samples.empty()) {
+    const double dt = secondsBetween(target_time, samples.back().time);
+    const double jump = (target.position - samples.back().position).norm();
+    if (dt <= 0.0) {
+      samples.back() = AimState::MotionSample{target_time, target.position};
+    } else if (dt > 0.30 ||
+               jump > kMotionResetSpeedMps * dt + kMotionResetMarginM) {
+      // 换板/换目标造成的位置跳变：旧历史不再代表同一个运动体。
+      samples.clear();
+      samples.push_back(AimState::MotionSample{target_time, target.position});
+    } else {
+      samples.push_back(AimState::MotionSample{target_time, target.position});
+    }
+  } else {
+    samples.push_back(AimState::MotionSample{target_time, target.position});
+  }
+  while (samples.size() > kMotionMaxSamples) samples.pop_front();
+  while (!samples.empty() &&
+         secondsBetween(target_time, samples.front().time) > kMotionWindowSec) {
+    samples.pop_front();
+  }
+
+  // 先用第四讲的速度作为兜底；拟合成功再替换。
+  state.has_motion = true;
+  state.motion_time = target_time;
+  state.motion_position = target.position;
+  state.motion_velocity = target.velocity;
+  state.motion_acceleration.setZero();
+
+  if (samples.size() < kMotionMinSamples) return;
+  const double span = secondsBetween(target_time, samples.front().time);
+  if (span < kMotionMinSpanSec) return;
+
+  // 归一化时间 u = (t - target_time) / span ∈ [-1, 0]，
+  // 基函数 [1, u, u²]，拟合系数直接对应 p0、v0/span、a0/span²。
+  Eigen::Matrix3d normal = Eigen::Matrix3d::Zero();
+  Eigen::Matrix3d rhs = Eigen::Matrix3d::Zero();
+  for (const auto& sample : samples) {
+    const double u =
+        std::clamp(secondsBetween(sample.time, target_time) / span, -1.0, 0.0);
+    const Eigen::Vector3d basis(1.0, u, u * u);
+    normal += basis * basis.transpose();
+    rhs += basis * sample.position.transpose();
+  }
+  const Eigen::Matrix3d coefficients = normal.ldlt().solve(rhs);
+  if (!coefficients.allFinite()) return;
+
+  Eigen::Vector3d velocity = coefficients.row(1).transpose() / span;
+  Eigen::Vector3d acceleration =
+      2.0 * coefficients.row(2).transpose() / (span * span);
+  if (!velocity.allFinite() || !acceleration.allFinite()) return;
+
+  double squared_error = 0.0;
+  for (const auto& sample : samples) {
+    const double u =
+        std::clamp(secondsBetween(sample.time, target_time) / span, -1.0, 0.0);
+    const Eigen::Vector3d prediction =
+        coefficients.row(0).transpose() + velocity * (u * span) +
+        0.5 * acceleration * (u * span) * (u * span);
+    squared_error += (prediction - sample.position).squaredNorm();
+  }
+  const double rms = std::sqrt(squared_error / static_cast<double>(samples.size()));
+  if (rms > kMotionMaxResidualM ||
+      (velocity - target.velocity).norm() > kMotionMaxVelocityErrorMps) {
+    return;  // 拟合不可信，保留第四讲的速度
+  }
+
+  state.motion_velocity = velocity;
+  const double accel_norm = acceleration.norm();
+  if (accel_norm >= kMotionAccelUseThreshold) {
+    acceleration *= kMotionAccelDamping;
+    const double damped_norm = acceleration.norm();
+    if (damped_norm > kMotionMaxAccelMps2) {
+      acceleration *= kMotionMaxAccelMps2 / damped_norm;
+    }
+    state.motion_acceleration = acceleration;
+  }
+}
+
+}  // namespace
+
+// ===========================================================================
+//  弹道入口
+// ===========================================================================
+BallisticSolution solveBallistic(double v0, double distance, double height,
+                                 const BallisticParams& params) {
+  if (params.drag_enabled && params.drag_k > 0.0) {
+    return solveBallisticDrag(v0, distance, height, params);
+  }
+  return solveBallisticVacuum(v0, distance, height, params.gravity,
+                              params.max_flight_time);
+}
+
+// ===========================================================================
+//  实测弹速滤波
+// ===========================================================================
+void BulletSpeedEstimator::reset() {
+  has = false;
+  value = 0.0;
+  latest_raw = 0.0;
+  candidate = 0.0;
+  candidate_since = TimePoint{};
+  last_update = TimePoint{};
+}
+
+double BulletSpeedEstimator::update(double measured, TimePoint now) {
+  constexpr double kMinSpeed = 5.0;
+  constexpr double kMaxSpeed = 45.0;
+
+  if (!std::isfinite(measured) || measured < kMinSpeed || measured > kMaxSpeed) {
+    return has ? value : std::numeric_limits<double>::quiet_NaN();
+  }
+  latest_raw = measured;
+
+  if (!has) {
+    has = true;
+    value = measured;
+    candidate = measured;
+    candidate_since = now;
+    last_update = now;
+    return value;
+  }
+
+  const double dt = std::clamp(secondsBetween(now, last_update), 0.0, 0.5);
+  last_update = now;
+  const double difference = measured - value;
+
+  if (std::abs(difference) <= kSpeedOutlierMps) {
+    // 正常波动：按时间常数做指数平滑，抑制摩擦轮测量噪声。
+    const double alpha = 1.0 - std::exp(-dt / kSpeedEmaTau);
+    value += alpha * difference;
+    candidate = value;
+    candidate_since = now;
+  } else {
+    // 明显偏离：先当野值；只有持续 kSpeedCandidateHoldSec 才认为是真实跳变。
+    if (std::abs(measured - candidate) > 0.5) {
+      candidate = measured;
+      candidate_since = now;
+    } else if (secondsBetween(now, candidate_since) >= kSpeedCandidateHoldSec) {
+      value = measured;
+      candidate = measured;
+      candidate_since = now;
+    }
+  }
+  return value;
+}
+
+// ===========================================================================
+//  跨帧状态
+// ===========================================================================
+void AimState::reset() {
+  bullet_speed.reset();
+  obs_latency_ms = 0.0;
+  comm_latency_ms = 0.0;
+  inference_ms = 0.0;
+  gimbal_error_deg = 0.0;
+  solve_us = 0.0;
+
+  last_result_time = TimePoint{};
+  has_result_time = false;
+  frame_period_ms = 0.0;
+  command_delay_ms = 0.0;
+
+  has_target_memory = false;
+  last_target = Target{};
+  last_target_time = TimePoint{};
+  coasting = false;
+  predicted_streak = 0;
+  lost_frames = 0;
+
+  motion_samples.clear();
+  has_motion = false;
+  motion_time = TimePoint{};
+  motion_position.setZero();
+  motion_velocity.setZero();
+  motion_acceleration.setZero();
+
+  has_pending_reacquire = false;
+  pending_target = Target{};
+  pending_time = TimePoint{};
+  pending_frames = 0;
+
+  has_command = false;
+  commanded_yaw = 0.0;
+  commanded_pitch = 0.0;
+  last_command_time = TimePoint{};
+
+  telemetry = AimTelemetry{};
+}
+
+// ===========================================================================
+//  第五讲主流程
+// ===========================================================================
+Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state) {
+  const auto solve_start = Clock::now();
+  Command command;
+
+  AimTelemetry& tel = state.telemetry;
+  tel = AimTelemetry{};
+  tel.drag = state.ballistics.drag_enabled && state.ballistics.drag_k > 0.0;
+  tel.infer_ms = inputs.inference_ms;
+  if (inputs.inference_ms > 0.0) {
+    ema(state.inference_ms, inputs.inference_ms, 0.2);
+    tel.infer_ms = state.inference_ms;
+  }
+
+  // ---- 1. 实测弹速（不是写死的 25 m/s） ----
+  const double v0 = state.bullet_speed.update(inputs.bullet_speed, now);
+  tel.v0 = v0;
+  tel.v0_raw = state.bullet_speed.latest_raw;
+  if (!std::isfinite(v0) || v0 <= 0.0) {
+    tel.solve_us =
+        std::chrono::duration<double, std::micro>(Clock::now() - solve_start).count();
+    state.solve_us = tel.solve_us;
+    return command;  // 没有有效弹速 -> 不控制
+  }
+
+  // ---- 2. 通信延迟：反馈消息的年龄（往返近似对称） ----
+  double comm_latency = 0.0;
+  if (inputs.gimbal.valid) {
+    comm_latency = std::clamp(secondsBetween(now, inputs.gimbal.timestamp), 0.0,
+                              kMaxCommLatencySec);
+    ema(state.comm_latency_ms, comm_latency * 1000.0, kLatencyEmaAlpha);
+    tel.comm_ms = state.comm_latency_ms;
+  }
+
+  // ---- 3. 目标记忆 / 短时预测 / 重新捕获 ----
+  bool have_target = false;
+  Target target;
+  TimePoint target_time;
+
+  // 控制线程比视觉快：如果视觉线程卡住，拿到的结果会越来越旧。
+  // 超过短时外推窗口就按"丢靶"处理，不能拿着几秒前的位置继续算。
+  const bool input_fresh =
+      inputs.target.has_value() &&
+      secondsBetween(now, inputs.target_time) <= kCoastMaxSec;
+
+  if (input_fresh) {
+    target_time = inputs.target_time;
+    bool accept = true;
+
+    if (state.has_target_memory) {
+      // 与"最近一次直接观测 + 运动模型外推"比较，而不是与上一帧预测比较：
+      // 这样即使中间连续多帧都是 TEMP_LOST 外推，重新出现时的跳变仍能被识别。
+      const TimePoint reference_time =
+          state.has_motion ? state.motion_time : state.last_target_time;
+      const Eigen::Vector3d reference_position =
+          state.has_motion ? state.motion_position : state.last_target.position;
+      const Eigen::Vector3d reference_velocity =
+          state.has_motion ? state.motion_velocity : state.last_target.velocity;
+      const Eigen::Vector3d reference_acceleration =
+          state.has_motion ? state.motion_acceleration : Eigen::Vector3d::Zero();
+      const double gap = secondsBetween(target_time, reference_time);
+      // 只在"刚刚丢过靶/只有外推帧"之后才做重捕确认。
+      // 连续的直接观测流里，正常运动/换板交给第四讲处理，不要在这里反复拒绝，
+      // 否则控制线程会退回 coast 状态、长时间无法开火。
+      const bool after_loss =
+          state.predicted_streak > 0 || state.coasting || state.lost_frames > 0;
+      if (gap > kReacquireGapSec && after_loss) {
+        const Eigen::Vector3d predicted =
+            reference_position + reference_velocity * gap +
+            0.5 * reference_acceleration * gap * gap;
+        const double jump = (inputs.target->position - predicted).norm();
+        if (jump > kReacquireJumpM) {
+          // 重新出现的位置离外推太远：可能是换板/换目标，先确认两帧一致再接受。
+          if (state.has_pending_reacquire &&
+              secondsBetween(target_time, state.pending_time) <= kPendingWindowSec &&
+              (inputs.target->position - state.pending_target.position).norm() <=
+                  kReacquireConsistencyM) {
+            ++state.pending_frames;
+          } else {
+            state.has_pending_reacquire = true;
+            state.pending_target = *inputs.target;
+            state.pending_time = target_time;
+            state.pending_frames = 1;
+          }
+          if (state.pending_frames < kReacquireConfirmFrames) {
+            accept = false;
+          } else {
+            state.has_pending_reacquire = false;
+            state.pending_frames = 0;
+          }
+        } else {
+          state.has_pending_reacquire = false;
+          state.pending_frames = 0;
+        }
+      } else {
+        state.has_pending_reacquire = false;
+        state.pending_frames = 0;
+      }
+    }
+
+    if (accept) {
+      // 控制线程比视觉快得多，同一个跟踪结果会被重复使用很多个节拍；
+      // 预测帧计数和运动模型只在"新的结果"上更新一次。
+      const bool new_result =
+          !state.has_target_memory || target_time != state.last_target_time;
+      state.last_target = *inputs.target;
+      state.last_target_time = target_time;
+      state.has_target_memory = true;
+      state.lost_frames = 0;
+      state.coasting = false;  // 重新拿到有效结果，退出丢靶外推
+      if (new_result) {
+        if (state.has_result_time) {
+          const double period_ms =
+              secondsBetween(target_time, state.last_result_time) * 1000.0;
+          if (period_ms > 5.0 && period_ms < 500.0) {
+            ema(state.frame_period_ms, period_ms, 0.2);
+          }
+        }
+        state.last_result_time = target_time;
+        state.has_result_time = true;
+        if (inputs.target->predicted) {
+          ++state.predicted_streak;
+        } else {
+          state.predicted_streak = 0;
+        }
+        updateMotionModel(state, *inputs.target, target_time,
+                          !inputs.target->predicted);
+      }
+      target = *inputs.target;
+      have_target = true;
+    }
+  }
+
+  if (!have_target && state.has_target_memory) {
+    // 跟踪已经 LOST：用最后一次速度短时外推，让云台保持预测而不是立刻松开。
+    const double age = secondsBetween(now, state.last_target_time);
+    if (age <= kCoastMaxSec) {
+      have_target = true;
+      target = state.last_target;
+      target_time = state.last_target_time;
+      state.coasting = true;
+      ++state.predicted_streak;
+      ++state.lost_frames;
+      if (!state.has_motion) {
+        updateMotionModel(state, target, target_time, false);
+      }
+    }
+  }
+
+  if (!have_target) {
+    state.coasting = false;
+    tel.solve_us =
+        std::chrono::duration<double, std::micro>(Clock::now() - solve_start).count();
+    state.solve_us = tel.solve_us;
+    return command;
+  }
+
+  tel.coasting = state.coasting;
+  tel.centered = target.centered;
+  tel.target_predicted = target.predicted;
+  tel.v_target = target.velocity.norm();
+  tel.target_position = target.position;
+
+  // 曝光时刻到解算时刻的总延迟（含图像传输、排队、推理、跟踪）。
+  const double obs_latency = std::max(0.0, secondsBetween(now, target_time));
+  ema(state.obs_latency_ms, obs_latency * 1000.0, kLatencyEmaAlpha);
+  tel.obs_ms = state.obs_latency_ms;
+  tel.target_age_ms = obs_latency * 1000.0;
+
+  // ---- 4. 不动点迭代：t_f 取决于 p_hit，p_hit 又取决于 t_f ----
+  //
+  //   t_f ← 0
+  //   重复：
+  //     p_hit ← p_obs + v·(Δt₁ + delay + t_f)
+  //     (θ, t_f_new) ← 弹道解算(v0, |p_hit.xy|, p_hit.z)
+  //     若 |t_f_new − t_f| < 1 ms → 停
+  //     t_f ← t_f_new
+  //
+  // 对横向运动的靶，两次就基本收敛；写成循环是为了把高速/远距离的情况也覆盖。
+  // 通信延迟只取反馈消息的年龄：Δt₁ 已经覆盖了曝光→解算的整段。
+  // 指令在仿真 Update 里的等待时间（用视觉结果周期估计）只做统计；
+  // 实测把它叠加进提前量会过冲，因为目标状态本身已经是在解算时刻估计的。
+  state.command_delay_ms = std::clamp(state.frame_period_ms, 0.0, 60.0);
+  tel.cmd_ms = state.command_delay_ms;
+  const double lead_base =
+      obs_latency + kFireDelaySec + comm_latency + extraLeadLatencySec();
+
+  // 预测锚点：最近一次直接观测（含二次项）；TEMP_LOST 时也继续用它外推。
+  const bool motion_ready = state.has_motion;
+  const Eigen::Vector3d motion_position =
+      motion_ready ? state.motion_position : target.position;
+  // 速度优先用二次拟合（补 EKF 的相位滞后）；拟合不可信时 updateMotionModel
+  // 会保留第四讲 EKF 速度作为兜底。二次项已阻尼/限幅。
+  Eigen::Vector3d motion_velocity =
+      motion_ready ? state.motion_velocity : target.velocity;
+  Eigen::Vector3d motion_acceleration =
+      motion_ready ? state.motion_acceleration : Eigen::Vector3d::Zero();
+  const TimePoint motion_time = motion_ready ? state.motion_time : target_time;
+  const double anchor_gap = std::max(0.0, secondsBetween(target_time, motion_time));
+
+  // 静止/微动目标：速度死区，避免把滤波噪声外推成横向偏差
+  // （静止靶的 EKF 速度本身就有几厘米/秒的抖动，外推 0.3 s 会变成好几厘米）。
+  if (target.velocity.norm() < kVelocityDeadbandMps) {
+    motion_velocity.setZero();
+    motion_acceleration.setZero();
+  }
+  tel.v_est = motion_velocity.norm();
+  tel.a_est = motion_acceleration.norm();
+
+  BallisticSolution solution;
+  Eigen::Vector3d aim_point = target.position;
+  double flight_time = 0.0;
+  bool solvable = true;
+  int iterations = 0;
+
+  for (iterations = 1; iterations <= kFixpointMaxIterations; ++iterations) {
+    const double tau = anchor_gap + lead_base + flight_time;
+    aim_point = motion_position + motion_velocity * tau +
+                0.5 * motion_acceleration * tau * tau;
+    const double horizontal = std::hypot(aim_point.x(), aim_point.y());
+    // 注意：世界系原点在云台，但"前方"不一定是 +x 轴（仿真里 IMU 稳定系的前方是 -y）。
+    // 这里只检查水平距离和数值有效性；目标是否在相机前方已由 PnP 的 tvec.z>0 保证，
+    // 不能再按 x 轴符号判断，否则会把横向扫描的一半当成"身后"。
+    if (!(horizontal >= kMinForwardM) || !std::isfinite(horizontal) ||
+        !std::isfinite(aim_point.z())) {
+      solvable = false;
+      break;
+    }
+    solution = solveBallistic(v0, horizontal, aim_point.z(), state.ballistics);
+    if (!solution.solvable) {
+      solvable = false;
+      break;
+    }
+    const double error = std::abs(solution.flight_time - flight_time);
+    flight_time = solution.flight_time;
+    if (error < kFixpointToleranceSec) break;
+  }
+
+  if (solvable) {
+    // 用收敛后的 t_f 再算一次命中点；弹道对 t_f 的依赖很弱，不需要再迭代。
+    const double tau = anchor_gap + lead_base + flight_time;
+    aim_point = motion_position + motion_velocity * tau +
+                0.5 * motion_acceleration * tau * tau;
+    const double horizontal = std::hypot(aim_point.x(), aim_point.y());
+    const BallisticSolution final_solution =
+        solveBallistic(v0, horizontal, aim_point.z(), state.ballistics);
+    if (!final_solution.solvable) {
+      solvable = false;
+    } else {
+      solution = final_solution;
+      flight_time = solution.flight_time;
+    }
+  }
+
+  tel.solvable = solvable;
+  tel.iterations = iterations;
+  tel.flight_s = flight_time;
+  tel.distance = solution.distance;
+  tel.height = solution.height;
+  tel.aim_point = aim_point;
+  tel.lead_m = (aim_point - target.position).norm();
+
+  if (!solvable) {
+    tel.solve_us =
+        std::chrono::duration<double, std::micro>(Clock::now() - solve_start).count();
+    state.solve_us = tel.solve_us;
+    return command;  // 明确"不控制"
+  }
+
+  // ---- 5. 世界系绝对角 ----
+  const double desired_yaw = std::atan2(aim_point.y(), aim_point.x());
+  const double desired_pitch =
+      std::clamp(solution.pitch, kMinElevationRad, kMaxElevationRad);
+  tel.yaw_deg = desired_yaw * 180.0 / kPi;
+  tel.pitch_deg = desired_pitch * 180.0 / kPi;
+
+  // 指令连续性：单步最多转 kMaxCommandSlewRadps，避免换板/重捕时指令剧烈跳变。
+  double yaw = desired_yaw;
+  double pitch = desired_pitch;
+  if (state.has_command) {
+    const double dt =
+        std::clamp(secondsBetween(now, state.last_command_time), 0.0, 0.1);
+    const double max_step = kMaxCommandSlewRadps * dt;
+    yaw = state.commanded_yaw +
+          std::clamp(wrapPi(desired_yaw - state.commanded_yaw), -max_step, max_step);
+    pitch = state.commanded_pitch +
+            std::clamp(desired_pitch - state.commanded_pitch, -max_step, max_step);
+  }
+
+  // ---- 6. 云台响应：对准误差 + 开火门控 ----
+  double yaw_error = 0.0;
+  double pitch_error = 0.0;
+  bool aligned = inputs.assume_aligned;
+  if (inputs.gimbal.valid) {
+    yaw_error = wrapPi(desired_yaw - inputs.gimbal.yaw);
+    pitch_error = desired_pitch - inputs.gimbal.pitch;
+    aligned = std::abs(yaw_error) <= kFireAlignRad &&
+              std::abs(pitch_error) <= kFireAlignRad;
+    tel.gimbal_yaw_deg = inputs.gimbal.yaw * 180.0 / kPi;
+    tel.gimbal_pitch_deg = inputs.gimbal.pitch * 180.0 / kPi;
+    tel.yaw_err_deg = yaw_error * 180.0 / kPi;
+    tel.pitch_err_deg = pitch_error * 180.0 / kPi;
+    ema(state.gimbal_error_deg,
+        (std::abs(yaw_error) + std::abs(pitch_error)) * 180.0 / kPi / 2.0,
+        kLatencyEmaAlpha);
+  }
+  tel.aligned = aligned;
+
+  const bool target_fresh = !state.coasting && obs_latency <= kShootMaxTargetAgeSec;
+  // 只有本帧有直接观测才开火：TEMP_LOST 时云台继续按模型外推，但不盲射。
+  const bool predicted_ok = state.predicted_streak == 0;
+  const bool reacquire_ok = !state.has_pending_reacquire;
+
+  command.control = true;
+  command.yaw = yaw;
+  command.pitch = pitch;
+  // centered = 第四讲在瞄旋转中心等待装甲板转入，此时开枪没有意义。
+  command.shoot = target_fresh && predicted_ok && reacquire_ok && aligned &&
+                  !target.centered;
+
+  state.commanded_yaw = yaw;
+  state.commanded_pitch = pitch;
+  state.has_command = true;
+  state.last_command_time = now;
+
+  tel.control = command.control;
+  tel.shoot = command.shoot;
+  tel.solve_us =
+      std::chrono::duration<double, std::micro>(Clock::now() - solve_start).count();
+  state.solve_us = tel.solve_us;
+  return command;
+}
+
+// 课业接口：每帧独立，保留原有的三参数签名。
+Command lesson05_aiming(const Target& target, TimePoint timestamp, double bullet_speed) {
+  AimState scratch;
+  AimInputs inputs;
+  inputs.target = target;
+  inputs.target_time = timestamp;
+  inputs.bullet_speed = bullet_speed;
+  inputs.assume_aligned = true;  // 纯函数接口拿不到云台反馈
+  return lesson05_aiming(inputs, Clock::now(), scratch);
+}
+
+// ===========================================================================
+//  可视化
+// ===========================================================================
+void lesson05_draw_aiming(cv::Mat& image, const AimTelemetry& t) {
+  if (image.empty()) return;
+
+  char lines[4][256];
+  std::snprintf(lines[0], sizeof(lines[0]),
+                "AIM v0=%.1f(raw %.0f) dt1=%.1fms comm=%.1fms cmd=%.1fms "
+                "infer=%.1fms solve=%.0fus",
+                t.v0, t.v0_raw, t.obs_ms, t.comm_ms, t.cmd_ms, t.infer_ms,
+                t.solve_us);
+  std::snprintf(lines[1], sizeof(lines[1]),
+                "    tf=%dms iter=%d d=%.2fm h=%+.2fm pitch=%+.1fdeg yaw=%+.1fdeg lead=%.0fmm",
+                static_cast<int>(t.flight_s * 1000.0), t.iterations, t.distance,
+                t.height, t.pitch_deg, t.yaw_deg, t.lead_m * 1000.0);
+  std::snprintf(lines[2], sizeof(lines[2]),
+                "    gimbal err yaw=%+.2f pitch=%+.2f deg %s %s %s",
+                t.yaw_err_deg, t.pitch_err_deg, t.aligned ? "[ALIGNED]" : "[SLEWING]",
+                t.control ? "[CONTROL]" : "[HOLD]", t.shoot ? "[FIRE]" : "");
+  std::snprintf(lines[3], sizeof(lines[3]),
+                "    %s v=%.2f a=%.2f coast=%d pred=%d center=%d age=%.0fms "
+                "aim=(%.2f %.2f %.2f)",
+                t.drag ? "drag" : "vacuum", t.v_est, t.a_est,
+                static_cast<int>(t.coasting), static_cast<int>(t.target_predicted),
+                static_cast<int>(t.centered), t.target_age_ms, t.aim_point.x(),
+                t.aim_point.y(), t.aim_point.z());
+
+  constexpr double kScale = 0.48;
+  constexpr int kThickness = 1;
+  constexpr int kLineHeight = 20;
+  constexpr int kPadding = 8;
+  int box_width = 0;
+  for (const auto& line : lines) {
+    int baseline = 0;
+    const cv::Size size =
+        cv::getTextSize(line, cv::FONT_HERSHEY_SIMPLEX, kScale, kThickness, &baseline);
+    box_width = std::max(box_width, size.width);
+  }
+  const cv::Rect panel(kPadding, kPadding,
+                       std::min(box_width + 2 * kPadding, image.cols - 2 * kPadding),
+                       4 * kLineHeight + kPadding);
+  cv::rectangle(image, panel, cv::Scalar(20, 20, 20), cv::FILLED);
+
+  const cv::Scalar colors[4] = {cv::Scalar(200, 200, 200), cv::Scalar(220, 220, 0),
+                                t.shoot ? cv::Scalar(0, 255, 0)
+                                        : (t.aligned ? cv::Scalar(0, 220, 220)
+                                                     : cv::Scalar(0, 160, 255)),
+                                cv::Scalar(200, 200, 200)};
+  for (int i = 0; i < 4; ++i) {
+    const int baseline = panel.y + kPadding + (i + 1) * kLineHeight - 5;
+    cv::putText(image, lines[i], cv::Point(panel.x + kPadding, baseline),
+                cv::FONT_HERSHEY_SIMPLEX, kScale, colors[i], kThickness, cv::LINE_AA);
+  }
+}
+
 }  // namespace training
