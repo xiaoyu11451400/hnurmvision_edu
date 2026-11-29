@@ -22,7 +22,7 @@ namespace {
 const std::string MODEL_PATH = "model/best.xml";
 // 置信度阈值：装甲板在远处像素少，网络得分偏低，0.65 会大面积漏检；
 // 先降到 0.35 观察命中率，误检交给第四讲的几何/关联筛选处理。
-constexpr float CONF_THRESHOLD = 0.42f;
+constexpr float CONF_THRESHOLD = 0.3f;
 // NMS 阈值：0.4 对重叠装甲板偏严，放到 0.5（同一辆车相邻板 IoU 通常 < 0.5）
 constexpr float NMS_THRESHOLD = 0.5f;
 constexpr int INPUT_W = 640;
@@ -67,6 +67,15 @@ constexpr int DIGIT_MIN_HEIGHT_PX = 5;
 // Otsu 失效（过曝 / 几乎全黑）时的固定阈值：比数字亮度低、比底板亮。
 // 仿真渲染的数字灰度只有 70 左右，固定阈值只能当作兜底，不能替代 Otsu。
 constexpr double DIGIT_FIXED_THRESHOLD = 110.0;
+
+// ---------------- 远距离颜色校验 ----------------
+// 只在关键点小到 letterbox 图无法拉正、必须改用原图分辨率校验时启用。
+// 真装甲的灯条是"浅色"高亮灯条：蓝方为亮青/蓝，红方为亮红。仿真实测
+// 真装甲灯条 V=247~255、S≈250；背景哨站板的灯条是深蓝（V≈175~228），
+// 能量机关是橙色，都过不了这道亮度/饱和度门槛。
+constexpr int BAR_MIN_VALUE = 235;       // HSV 的 V 下限（0~255）
+constexpr int BAR_MIN_SATURATION = 160;  // HSV 的 S 下限
+constexpr int BAR_MIN_PIXELS = 3;        // 原图里至少要有这么多灯条像素
 
 // ---------------- 模型加载（整个进程只执行一次） ----------------
 // 把 Core / 模型 / InferRequest 封装在一起。
@@ -215,6 +224,29 @@ void lesson03_draw_armors(cv::Mat& image, const std::vector<Armor>& armors) {
 // 全程只做小尺寸 ROI 上的灰度化、阈值和轮廓分析，耗时在微秒级。
 // reason 非空时写入第一个拒绝原因（调试用），成功时写入 "ok"。
 namespace {
+// 远距离兜底：检测框里是否含有"浅色灯条"像素。
+// 蓝方灯条取 H∈[70,135]（青~蓝），红方取 H≤15 或 H≥165；并要求高亮、高饱和。
+// 直接在原始分辨率图上裁剪，远处目标也还有几十个像素，比 letterbox 图可靠。
+bool hasBrightLightBar(const cv::Mat& bgr, const cv::Rect& box) {
+  if (bgr.empty()) return false;
+  const cv::Rect roi = box & cv::Rect(0, 0, bgr.cols, bgr.rows);
+  if (roi.width < 2 || roi.height < 2) return false;
+
+  cv::Mat hsv;
+  cv::cvtColor(bgr(roi), hsv, cv::COLOR_BGR2HSV);
+
+  cv::Mat blue, red_low, red_high;
+  cv::inRange(hsv, cv::Scalar(70, BAR_MIN_SATURATION, BAR_MIN_VALUE),
+              cv::Scalar(135, 255, 255), blue);
+  cv::inRange(hsv, cv::Scalar(0, BAR_MIN_SATURATION, BAR_MIN_VALUE), cv::Scalar(15, 255, 255),
+              red_low);
+  cv::inRange(hsv, cv::Scalar(165, BAR_MIN_SATURATION, BAR_MIN_VALUE), cv::Scalar(180, 255, 255),
+              red_high);
+
+  const int count = cv::countNonZero(blue) + cv::countNonZero(red_low) + cv::countNonZero(red_high);
+  return count >= BAR_MIN_PIXELS;
+}
+
 bool findDigitContour(const cv::Mat& binary, const char** reason);
 
 bool verifyArmorDigitImpl(const cv::Mat& roiImg, const char** reason) {
@@ -415,6 +447,11 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image) {
     return data[static_cast<size_t>(row) * num_boxes + i];
   };
 
+  // Letterbox 逆映射：x_in = x_orig * ratio + pad.x  =>  x_orig = (x_in - pad.x) / ratio
+  const auto toOriginal = [ratio, pad](const cv::Point2f& p) {
+    return cv::Point2f((p.x - pad.x) / ratio, (p.y - pad.y) / ratio);
+  };
+
   // ---------------- 3. 遍历预测框，按置信度过滤 ----------------
   struct Detection {
     cv::Rect2f box;                     // 640x640 letterbox 坐标系下的 xywh
@@ -432,6 +469,8 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image) {
   int debug_top_class = -1;
   int debug_above_threshold = 0;
   int debug_digit_rejected = 0;
+  int debug_empty_warp = 0;
+  int debug_color_rejected = 0;
 
   for (int i = 0; i < num_boxes; ++i) {
     // 索引 4 起是各类别分数（单类别模型时索引 4 就是置信度）。
@@ -471,11 +510,53 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image) {
     // ---------------- 跨板误检兜底：装甲板中间必须有白色数字 ----------------
     // 用关键点把检测框透视拉正后做轻量几何校验。返回 false 说明中间只有
     // 两块装甲板之间的黑色缝隙，是典型的跨板误检，直接丢弃（不再参与 NMS）。
-    // 目标太远时 ROI 太小（warpArmorRoi 返回空），数字只有几个像素、校验不可靠，
-    // 此时放行而不是误杀，避免丢失远处目标。
-    const cv::Mat armor_roi = warpArmorRoi(letterboxed, d.kpts);
+    //
+    // 拉正先用 letterbox 图；失败再退回原始分辨率图。远处装甲板在 640x640 的
+    // letterbox 图上只剩 12x5 px 左右，高度不足 warpArmorRoi 的 8 px 下限，
+    // 但原图（1440x1080）上同一块板还有 27x11 px，足够做数字校验。只按 letterbox
+    // 尺寸判断会把远处目标整片丢掉；改用原图分辨率校验，再在下面加一道颜色门槛
+    // 区分"真装甲的浅色灯条"和"背景的深色/橙色亮板"。
+    std::array<cv::Point2f, NUM_KEYPOINTS> kpts_orig{};
+    for (int k = 0; k < NUM_KEYPOINTS; ++k) kpts_orig[k] = toOriginal(d.kpts[k]);
+
+    cv::Mat armor_roi = warpArmorRoi(letterboxed, d.kpts);
+    bool used_original_scale = false;
+    if (armor_roi.empty()) {
+      armor_roi = warpArmorRoi(image, kpts_orig);
+      used_original_scale = !armor_roi.empty();
+    }
+    if (armor_roi.empty()) {
+      // 原始分辨率下都凑不出 8 px 板面：要么目标真的太小，要么是背景亮板
+      // （能量机关、哨站塔图形）。这个尺寸下数字校验和 PnP 都不可用，丢弃。
+      if (debug) {
+        ++debug_empty_warp;
+        std::fprintf(stderr, "[lesson03][dbg]   reject empty_warp box=%.1fx%.1f class=%d\n",
+                     d.box.width, d.box.height, d.class_id);
+      }
+      continue;
+    }
+
+    // 远距离路径（letterbox 图放不下、改在原图上校验）再加一道颜色门槛：
+    // 框里必须有高亮、高饱和的浅色灯条。背景哨站板的深蓝灯条和橙色能量机关
+    // 会被挡掉；真装甲的浅色灯条 V 接近 255，能稳定通过。
+    if (used_original_scale) {
+      const int margin = 2;  // 原图像素；防止检测框略微内缩切掉灯条
+      const cv::Rect box_orig(
+          cvRound((d.box.x - pad.x) / ratio) - margin,
+          cvRound((d.box.y - pad.y) / ratio) - margin,
+          cvRound(d.box.width / ratio) + 2 * margin,
+          cvRound(d.box.height / ratio) + 2 * margin);
+      if (!hasBrightLightBar(image, box_orig)) {
+        if (debug) {
+          ++debug_color_rejected;
+          std::fprintf(stderr, "[lesson03][dbg]   reject dim_bar box=%.1fx%.1f class=%d\n",
+                       d.box.width, d.box.height, d.class_id);
+        }
+        continue;
+      }
+    }
     const char* reject_reason = nullptr;
-    if (!armor_roi.empty() && !verifyArmorDigitImpl(armor_roi, debug ? &reject_reason : nullptr)) {
+    if (!verifyArmorDigitImpl(armor_roi, debug ? &reject_reason : nullptr)) {
       if (debug) {
         ++debug_digit_rejected;
         // 调试：把前若干个被拒的 ROI 存下来，方便肉眼确认是不是校验本身误杀。
@@ -518,12 +599,7 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image) {
   }
 
   // ---------------- 5. 坐标逆映射 ----------------
-  // Letterbox 变换：x_in = x_orig * ratio + pad.x
-  // 逆变换：x_orig = (x_in - pad.x) / ratio
-  const auto toOriginal = [ratio, pad](const cv::Point2f& p) {
-    return cv::Point2f((p.x - pad.x) / ratio, (p.y - pad.y) / ratio);
-  };
-
+  // toOriginal 已在推理后定义（数字校验的远距离兜底也要用）。
   // 训练标注的关键点顺序是 左上、左下、右下、右上（见 armor_pose.yaml 中
   // flip_idx: [3, 2, 1, 0]，水平翻转后顺序不变）。Armor 要求
   // 左上、右上、右下、左下，所以这里重排索引。
@@ -559,12 +635,21 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image) {
     // 每帧一行：最高原始分/类别、过阈值框数、NMS 后框数
     std::fprintf(stderr,
                  "[lesson03][dbg] top_score=%.3f top_class=%d above_thr(%.2f)=%d "
-                 "digit_rejected=%d nms_kept=%d\n",
+                 "digit_rejected=%d empty_warp=%d dim_bar=%d nms_kept=%d\n",
                  debug_top_score, debug_top_class, static_cast<double>(CONF_THRESHOLD),
-                 debug_above_threshold, debug_digit_rejected, static_cast<int>(keep.size()));
+                 debug_above_threshold, debug_digit_rejected, debug_empty_warp,
+                 debug_color_rejected, static_cast<int>(keep.size()));
     for (const Armor& armor : armors) {
-      std::fprintf(stderr, "[lesson03][dbg]   armor class=%d score=%.3f large=%d\n",
-                   armor.class_id, armor.confidence, static_cast<int>(armor.large_armor));
+      // 中心点用原始图像坐标，方便在窗口里对照误检落在了画面哪个位置
+      // （例如背景哨站板在画面左右两侧，真目标始终在中间）。
+      float cx = 0.f, cy = 0.f;
+      for (const cv::Point2f& p : armor.corners) {
+        cx += p.x * 0.25f;
+        cy += p.y * 0.25f;
+      }
+      std::fprintf(stderr,
+                   "[lesson03][dbg]   armor class=%d score=%.3f large=%d cx=%.0f cy=%.0f\n",
+                   armor.class_id, armor.confidence, static_cast<int>(armor.large_armor), cx, cy);
     }
   }
 
