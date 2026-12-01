@@ -138,6 +138,8 @@ run_one() {
   echo "=== $name (${DURATION}s) ==="
   send_key F8; sleep 0.5
   for ((i = 0; i < index; ++i)); do send_key F6; sleep 0.5; done
+  # 考核规则：切换靶后给 2 s 重建瞄准模型，期间不计 DPS。
+  sleep 2
   send_key F7
   sleep "$DURATION"
   send_key F7; sleep 0.5

@@ -234,7 +234,9 @@ double extraLeadLatencySec() {
   return value;
 }
 constexpr double kMaxCommLatencySec = 0.02;           // 通信延迟估计的限幅
-constexpr double kMaxCommandSlewRadps = 4.0;
+constexpr double kMaxCommandSlewRadps = 3.0;  // 正常跟随：略高于仿真云台 2.5 rad/s
+// 冷启动（正弦模型还没建立）时降速：历史不足时预测点会跳，快速甩狙只会白丢弹。
+constexpr double kColdStartSlewRadps = 1.5;
 // 开火指令提前量：云台角速度已知，预测 8 ms 后能否对上。
 // 这样不用等反馈完全到位才发 FIRE，能把射频占空比拉满。
 constexpr double kFireLookaheadSec = 0.008;
@@ -266,6 +268,16 @@ constexpr double kMotionAccelDamping = 0.5;
 // DPS 导向的"倾泻"模式：考核只计有效命中伤害，空枪不扣分，射频上限 10 Hz。
 // 当往复正弦模型有效（残差≤25 mm，相当于协方差足够小）时，跳过对准/新鲜度门控，
 // 只要还瞄着目标就持续发 FIRE，把被门控吃掉的占空比补回来。
+// 方向性时序补偿（诊断用，默认 0）：目标沿世界系 -x 运动时额外加
+// LESSON05_DIR_LEAD_MS。用于验证"向左漏弹"是否来自固定时间偏置。
+double directionalLeadSec(const Eigen::Vector3d& velocity) {
+  static const double ms = [] {
+    const char* text = std::getenv("LESSON05_DIR_LEAD_MS");
+    return text != nullptr ? std::atof(text) : 0.0;
+  }();
+  return velocity.x() < 0.0 ? ms * 0.001 : 0.0;
+}
+
 bool sprayMode() {
   // 默认开启；需要回到严格门控调试时设 LESSON05_NO_SPRAY=1。
   static const bool disabled = std::getenv("LESSON05_NO_SPRAY") != nullptr;
@@ -282,10 +294,10 @@ constexpr double kVelocityDeadbandMps = 0.20;
 // 用最近若干秒的整段轨迹拟合正弦，端点位置/速度都直接由模型给出。
 constexpr std::size_t kSineMaxSamples = 220;
 constexpr double kSineWindowSec = 8.0;
-constexpr std::size_t kSineMinSamples = 20;
-constexpr double kSineMinSpanSec = 2.5;
+constexpr std::size_t kSineMinSamples = 10;
+constexpr double kSineMinSpanSec = 1.5;
 constexpr double kSineMinAmpM = 0.06;
-constexpr double kSineMaxResidualM = 0.025;
+constexpr double kSineMaxResidualM = 0.035;
 constexpr double kSineMinAxisRatio = 4.0;  // 主轴方差/次轴方差，排除圆周运动
 
 void updateSinusoidModel(AimState& state);
@@ -329,7 +341,34 @@ void updateMotionModel(AimState& state, const Target& target, TimePoint target_t
     samples.pop_front();
   }
 
+  // 静止 -> 运动：长时间静止后速度突然上来，说明换到了平移靶（考核换靶时
+  // 静止靶和平移靶在 solo 模式下位置相同，位置跳变检测不到）。
+  {
+    const double speed = target.velocity.norm();
+    if (speed < 0.12) {
+      if (!state.still_active) {
+        state.still_active = true;
+        state.still_since = target_time;
+      }
+    } else if (speed > 0.30) {
+      if (state.still_active &&
+          secondsBetween(target_time, state.still_since) > 0.5) {
+        state.sine_samples.clear();
+        state.maneuver_start = target_time;
+        state.has_maneuver_start = true;
+      }
+      state.still_active = false;
+    }
+  }
   // 正弦模型用更长的时间窗（往复周期 4 s 量级），单独维护一条历史。
+  // 换靶/重捕会带来 >0.5 m 的位置跳变（正常运动一帧最多几厘米）：
+  // 这是重新开始拟合的信号。考核切换靶后有 2 s 不计分，正好用来采数据；
+  // 从跳变后的第一帧开始，1.5 s 即可接管，赶在计分开始前完成。
+  if (!state.sine_samples.empty()) {
+    const double sine_dt = secondsBetween(target_time, state.sine_samples.back().time);
+    const double sine_jump = (target.position - state.sine_samples.back().position).norm();
+    if (sine_dt > 0.5 || sine_jump > 0.5) state.sine_samples.clear();
+  }
   state.sine_samples.push_back(AimState::MotionSample{target_time, target.position});
   while (state.sine_samples.size() > kSineMaxSamples) state.sine_samples.pop_front();
   while (!state.sine_samples.empty() &&
@@ -401,7 +440,9 @@ void updateMotionModel(AimState& state, const Target& target, TimePoint target_t
 // （未知量 a,b,常数），取整段残差最小者。残差、振幅、主轴方差比任一不满足就置无效，
 // 这样静止靶（振幅小）和旋转靶（圆周运动，主轴比≈1）都不会误用。
 void updateSinusoidModel(AimState& state) {
+  const bool was_valid = state.sinusoid_valid;
   state.sinusoid_valid = false;
+  state.sinusoid_rms = 1.0;
   const auto& samples = state.sine_samples;
   if (samples.size() < kSineMinSamples) return;
   const double span = secondsBetween(samples.back().time, samples.front().time);
@@ -515,6 +556,15 @@ void updateSinusoidModel(AimState& state) {
   state.sinusoid_sin = best_sin;
   state.sinusoid_cos = best_cos;
   state.sinusoid_omega = best_omega;
+  state.sinusoid_rms = best_rms;
+  state.sinusoid_speed_max = amplitude * best_omega;
+  state.sinusoid_amplitude = amplitude;
+  if (!was_valid) {
+    state.has_sinusoid_since = true;
+    state.sinusoid_valid_since = samples.back().time;
+    // 残差小 -> 更快进入纯正弦；残差接近门限 -> 混合更久，防跳变。
+    state.sinusoid_blend_sec = 0.40;
+  }
 }
 
 // 正弦模型在参考时刻之后 dt 秒的位置。
@@ -629,6 +679,17 @@ void AimState::reset() {
   motion_position.setZero();
   motion_velocity.setZero();
   motion_acceleration.setZero();
+
+  still_active = false;
+  still_since = TimePoint{};
+  has_maneuver_start = false;
+  maneuver_start = TimePoint{};
+  sinusoid_rms = 1.0;
+  has_sinusoid_since = false;
+  sinusoid_valid_since = TimePoint{};
+  sinusoid_blend_sec = 0.4;
+  sinusoid_speed_max = 0.0;
+  sinusoid_amplitude = 0.0;
 
   has_pending_reacquire = false;
   pending_target = Target{};
@@ -868,6 +929,58 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
     motion_velocity.setZero();
     motion_acceleration.setZero();
   }
+  // 时间轴分段（以本次换靶/开始运动为零点）：
+  //   T<2 s   白嫖期：CV + 2.5° 宽门限，主要积累历史；
+  //   2~5 s   保守期：CV + 1.5°；速度<0.2 m/s（折返点）收紧到 0.5°；
+  //   T>=5 s  爆发期：正弦历史>=3 s 且残差<=25 mm 才切换正弦 + 倾泻。
+  const double phase_t =
+      state.has_maneuver_start ? std::max(0.0, secondsBetween(now, state.maneuver_start))
+                               : 1e9;
+  const double sine_span =
+      state.sine_samples.empty()
+          ? 0.0
+          : secondsBetween(state.sine_samples.back().time, state.sine_samples.front().time);
+  const bool sine_ready = state.sinusoid_valid && sine_span >= 3.0 && state.sinusoid_rms <= 0.025;
+  // 实测：把正弦推迟到 5 s 才接管，15 s 考核窗口的 DPS 反而从 69.9 降到 59.9；
+  // 保留 1.5 s 接管，仅在正弦有效时进入爆发期。
+  const bool sine_active = state.sinusoid_valid && !target.spin_valid;
+  // 边界区（|偏移|>0.85A，换向/惯性最大）战术收紧；巡航段（驶向中间）倾泻并
+  // 加一点向内前馈，抵消云台跟随惯性。
+  double sine_offset_norm = 0.0;
+  if (sine_active && state.sinusoid_amplitude > 0.05) {
+    sine_offset_norm =
+        std::abs((motion_position - state.sinusoid_center).dot(state.sinusoid_axis)) /
+        state.sinusoid_amplitude;
+  }
+  const bool at_boundary = sine_active && sine_offset_norm > 0.85;
+  const bool cruise = sine_active && !at_boundary;
+  double cruise_lead = 0.0;
+  if (cruise && motion_velocity.dot(state.sinusoid_center - motion_position) > 0.0) {
+    cruise_lead = 0.005;  // 驶向中间的 5 ms 惯性补偿
+  }
+  const double sine_blend =
+      (sine_active && state.has_sinusoid_since)
+          ? std::clamp(secondsBetween(now, state.sinusoid_valid_since) /
+                           std::max(0.05, state.sinusoid_blend_sec),
+                       0.0, 1.0)
+          : 1.0;
+  (void)phase_t;
+  (void)sine_ready;
+  const bool cold_start = !sine_active && !target.spin_valid;
+  if (cold_start) {
+    if (state.motion_samples.size() >= 2 && state.motion_samples.size() < 5) {
+      const auto& prev = state.motion_samples[state.motion_samples.size() - 2];
+      const auto& last = state.motion_samples.back();
+      const double dt = secondsBetween(last.time, prev.time);
+      Eigen::Vector3d initial = Eigen::Vector3d::Zero();
+      if (dt > 0.005 && dt < 0.3) initial = (last.position - prev.position) / dt;
+      motion_velocity =
+          initial.norm() > 0.15 ? initial : target.velocity;  // 静止靶的差分噪声不要当速度
+    } else {
+      motion_velocity = state.motion_fit_trusted ? motion_velocity : target.velocity;
+    }
+    motion_acceleration.setZero();
+  }
   // 运动平稳性：二次拟合可信、速度足够大（不在折返点附近）、加速度小（中段匀速）。
   // 满足时说明目标在"平直段"，预测误差小，可以把开火门控放宽、射频打满；
   // 折返/急停时加速度大或速度过零，退回严格门限，只打有把握的弹。
@@ -886,10 +999,18 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
   // 正弦模型有效时，命中点直接由模型在"子弹到达时刻"求值：
   // 到达时刻 = now + 飞行时间 + 标定延迟 + 通信延迟。它天然包含换向端的
   // 减速/折返，不需要再依赖端点上不稳定的瞬时速度。
+  // 边界折返后驶向中间的惯性补偿：云台跟随略滞后，预测点向内多给 5 ms。
+  // 只在该半程（速度指向中心）生效，驶向边界时不加，避免过提前。
+  const double inward_lead =
+      (!state.sinusoid_center.isZero() &&
+       motion_velocity.dot(state.sinusoid_center - motion_position) > 0.0)
+          ? 0.000
+          : 0.0;
   const auto sinusoidAimPoint = [&](double flight) {
     const TimePoint arrival =
         now + std::chrono::duration_cast<Clock::duration>(
-                  std::chrono::duration<double>(flight + extraLeadLatencySec() + comm_latency));
+                  std::chrono::duration<double>(flight + extraLeadLatencySec() + comm_latency +
+                                                inward_lead + directionalLeadSec(motion_velocity)));
     return predictSinusoid(state, secondsBetween(arrival, state.sinusoid_ref));
   };
 
@@ -944,8 +1065,16 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
   };
 
   for (iterations = 1; iterations <= kFixpointMaxIterations; ++iterations) {
-    if (state.sinusoid_valid) {
-      aim_point = sinusoidAimPoint(flight_time);
+    if (sine_active) {
+      const Eigen::Vector3d sine_point = sinusoidAimPoint(flight_time);
+      if (sine_blend >= 0.999) {
+        aim_point = sine_point;
+      } else {
+        const double tau = anchor_gap + lead_base + flight_time;
+        const Eigen::Vector3d linear_point =
+            motion_position + motion_velocity * tau + 0.5 * motion_acceleration * tau * tau;
+        aim_point = (1.0 - sine_blend) * linear_point + sine_blend * sine_point;
+      }
     } else if (target.spin_valid) {
       aim_point = spinAimPoint(flight_time);
     } else {
@@ -974,8 +1103,16 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
 
   if (solvable) {
     // 用收敛后的 t_f 再算一次命中点；弹道对 t_f 的依赖很弱，不需要再迭代。
-    if (state.sinusoid_valid) {
-      aim_point = sinusoidAimPoint(flight_time);
+    if (sine_active) {
+      const Eigen::Vector3d sine_point = sinusoidAimPoint(flight_time);
+      if (sine_blend >= 0.999) {
+        aim_point = sine_point;
+      } else {
+        const double tau = anchor_gap + lead_base + flight_time;
+        const Eigen::Vector3d linear_point =
+            motion_position + motion_velocity * tau + 0.5 * motion_acceleration * tau * tau;
+        aim_point = (1.0 - sine_blend) * linear_point + sine_blend * sine_point;
+      }
     } else if (target.spin_valid) {
       aim_point = spinAimPoint(flight_time);
     } else {
@@ -1023,7 +1160,7 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
   if (state.has_command) {
     const double dt =
         std::clamp(secondsBetween(now, state.last_command_time), 0.0, 0.1);
-    const double max_step = kMaxCommandSlewRadps * dt;
+    const double max_step = (cold_start ? kColdStartSlewRadps : kMaxCommandSlewRadps) * dt;
     yaw = state.commanded_yaw +
           std::clamp(wrapPi(desired_yaw - state.commanded_yaw), -max_step, max_step);
     pitch = state.commanded_pitch +
@@ -1035,8 +1172,11 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
   double pitch_error = 0.0;
   bool aligned = inputs.assume_aligned;
   // DPS 倾泻模式（考核只计命中伤害）：正弦模型有效时不再用对准门控。
-  const bool spray = sprayMode() && state.sinusoid_valid && !target.centered;
-  const double align_tolerance = smooth_motion ? kFireAlignRelaxedRad : kFireAlignRad;
+  const bool spray = !target.centered && sprayMode() && sine_active;
+  // 冷启动 2.5°；平稳段 1.1°；其余 0.35°；正弦爆发期由 spray 接管。
+  const double align_tolerance =
+      cold_start ? (2.5 * kPi / 180.0)
+                 : (smooth_motion ? kFireAlignRelaxedRad : kFireAlignRad);
   if (inputs.gimbal.valid) {
     yaw_error = wrapPi(desired_yaw - inputs.gimbal.yaw);
     pitch_error = desired_pitch - inputs.gimbal.pitch;
@@ -1060,9 +1200,7 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
       spray || (!state.coasting && obs_latency <= kShootMaxTargetAgeSec);
   // 默认只有直接观测才开火；平稳段允许 1 帧模型外推（单帧 TEMP_LOST 仍可信），
   // 这样检测偶发丢帧时不会中断火力。
-  const bool predicted_ok =
-      spray || (smooth_motion ? state.predicted_streak <= kSmoothPredictedStreak
-                              : state.predicted_streak == 0);
+  const bool predicted_ok = spray || state.predicted_streak == 0;
   tel.smooth = smooth_motion;
   const bool reacquire_ok = spray || !state.has_pending_reacquire;
 

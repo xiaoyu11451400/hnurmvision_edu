@@ -166,6 +166,13 @@ struct AimState {
   // 端点处速度→0，二次拟合的端点导数不稳定；直接拟合整个往复轨迹可以把
   // 换向端的系统性外偏消掉。仅在轨迹近似直线、拟合残差小时启用。
   std::deque<MotionSample> sine_samples;
+  // 静止->运动 的切换检测：考核换靶后旧的静止靶会停在同一位置，
+  // 仅靠位置跳变识别不到；用"长时间静止后突然运动"作为换靶信号清空正弦历史。
+  // 本次换靶/开始运动的时刻：用于 T=0~2s / 2~5s / >5s 的分段策略。
+  bool has_maneuver_start = false;
+  TimePoint maneuver_start{};
+  bool still_active = false;
+  TimePoint still_since{};
   bool sinusoid_valid = false;
   TimePoint sinusoid_ref{};
   Eigen::Vector3d sinusoid_center = Eigen::Vector3d::Zero();
@@ -173,6 +180,13 @@ struct AimState {
   double sinusoid_sin = 0.0;
   double sinusoid_cos = 0.0;
   double sinusoid_omega = 0.0;
+  double sinusoid_rms = 1.0;  // 当前拟合残差（m）
+  // 正弦模型首次生效的时刻：用于 CV->正弦 0.4 s 预测混合，消除切换跳变。
+  bool has_sinusoid_since = false;
+  TimePoint sinusoid_valid_since{};
+  double sinusoid_blend_sec = 0.4;   // 接入混合时长（按接管时残差自适应）
+  double sinusoid_speed_max = 0.0;   // 模型的峰值速度 A*omega
+  double sinusoid_amplitude = 0.0;   // 模型振幅 A（用于判定边界区）
   TimePoint motion_time{};
   Eigen::Vector3d motion_position = Eigen::Vector3d::Zero();
   Eigen::Vector3d motion_velocity = Eigen::Vector3d::Zero();

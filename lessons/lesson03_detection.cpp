@@ -11,29 +11,24 @@
 #include <vector>
 
 #include <opencv2/opencv.hpp>
-#include <openvino/openvino.hpp>
 
 #include "lessons.hpp"
+#include "trt_engine.hpp"
 
 namespace training {
 namespace {
 
 // ---------------- 模型与后处理配置 ----------------
-const std::string MODEL_PATH = "model/best.xml";
+const std::string MODEL_PATH = "model/best.engine";
 // 置信度阈值：装甲板在远处像素少，网络得分偏低，0.65 会大面积漏检；
 // 先降到 0.35 观察命中率，误检交给第四讲的几何/关联筛选处理。
 constexpr float CONF_THRESHOLD = 0.3f;
 // NMS 阈值：0.4 对重叠装甲板偏严，放到 0.5（同一辆车相邻板 IoU 通常 < 0.5）
 constexpr float NMS_THRESHOLD = 0.5f;
-constexpr int INPUT_W = 640;
-constexpr int INPUT_H = 640;
 constexpr int NUM_KEYPOINTS = 4;  // 每个装甲板 4 个角点，每个点 x,y 两个值
 
-// 是否做 BGR -> RGB 通道交换。
-// Ultralytics 训练时把 BGR 图像转成 RGB 送入网络，而 OpenVINO 只做计算、
-// 不会自动交换通道，所以这里必须交换。
-// 在验证集 200 张图上实测：交换后召回 85.8%，不交换只有 72.6%。
-constexpr bool SWAP_RB = true;
+// BGR -> RGB 通道交换、Letterbox 尺寸归一化都已在 TensorRTEngine::infer() 内部完成。
+// Ultralytics 训练时网络吃的是 RGB、[0,1] 归一化的 640x640 图，引擎封装保持同样约定。
 
 constexpr int VIEW_LINE_THICKNESS = 2;
 constexpr double VIEW_FONT_SCALE = 0.6;
@@ -78,28 +73,25 @@ constexpr int BAR_MIN_SATURATION = 160;  // HSV 的 S 下限
 constexpr int BAR_MIN_PIXELS = 3;        // 原图里至少要有这么多灯条像素
 
 // ---------------- 模型加载（整个进程只执行一次） ----------------
-// 把 Core / 模型 / InferRequest 封装在一起。
-// 注意成员声明顺序：core 必须比 compiled 先构造、后析构。
+// TensorRTEngine 内部持有 runtime / engine / context 和 GPU 显存，
+// 构造一次、反复 infer()，不会在每帧重新 malloc。
 struct Detector {
-  ov::Core core;
-  ov::CompiledModel compiled;
-  ov::InferRequest request;
+  TensorRTEngine engine;
   int box_length = 0;       // 每个预测框的输出长度
   int num_classes = 0;      // 类别数（从输出维度推导）
   int kpt_offset = 0;       // 关键点在输出中的起始行
 
-  Detector() {
-    // read_model 会自动识别 .xml + 同目录 .bin
-    const std::shared_ptr<ov::Model> model = core.read_model(MODEL_PATH);
-    compiled = core.compile_model(model, "CPU");
-    request = compiled.create_infer_request();
-
+  Detector() : engine(MODEL_PATH) {
     // 输出形状为 [1, box_length, num_boxes]，例如 [1, 26, 8400]
-    const auto shape = compiled.output().get_partial_shape();
-    if (shape.size() < 3 || !shape[1].is_static() || !shape[2].is_static()) {
-      throw std::runtime_error("[lesson03] 模型输出形状必须是静态的 [1, N, 8400]");
+    const std::vector<int64_t>& shape = engine.outputShape();
+    if (shape.size() != 3 || shape[1] <= 0 || shape[2] <= 0) {
+      throw std::runtime_error("[lesson03] 模型输出形状必须是静态的 [1, N, num_boxes]");
     }
-    box_length = static_cast<int>(shape[1].get_length());
+    if (shape[2] <= shape[1]) {
+      throw std::runtime_error(
+          "[lesson03] 输出形状疑似为 [1, num_boxes, N]，请确认模型导出为 [1, N, num_boxes]");
+    }
+    box_length = static_cast<int>(shape[1]);
     // 输出布局：4(xywh) + num_classes(各类别分数) + 8(4 个关键点 xy)
     num_classes = box_length - 4 - 2 * NUM_KEYPOINTS;
     kpt_offset = 4 + num_classes;
@@ -115,23 +107,6 @@ Detector& detector() {
   // C++11 起，函数内 static 局部变量的初始化是线程安全的
   static Detector instance;
   return instance;
-}
-
-// ---------------- 预处理：Letterbox ----------------
-// 保持长宽比缩放，再把图像居中放进 640x640 的灰色画布。
-// ratio 返回缩放比例，pad 返回左上角填充宽度，用于后处理逆映射。
-void letterbox(const cv::Mat& image, cv::Mat& out, float& ratio, cv::Point2f& pad) {
-  ratio = std::min(static_cast<float>(INPUT_W) / image.cols,
-                   static_cast<float>(INPUT_H) / image.rows);
-  const int new_w = static_cast<int>(std::round(image.cols * ratio));
-  const int new_h = static_cast<int>(std::round(image.rows * ratio));
-
-  cv::Mat resized;
-  cv::resize(image, resized, cv::Size(new_w, new_h), 0, 0, cv::INTER_LINEAR);
-
-  pad = cv::Point2f((INPUT_W - new_w) / 2.0f, (INPUT_H - new_h) / 2.0f);
-  out = cv::Mat(INPUT_H, INPUT_W, CV_8UC3, cv::Scalar(114, 114, 114));
-  resized.copyTo(out(cv::Rect(static_cast<int>(pad.x), static_cast<int>(pad.y), new_w, new_h)));
 }
 
 // ---------------- IoU ----------------
@@ -403,44 +378,17 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image) {
 
   Detector& det = detector();
 
-  // ---------------- 1. 图像预处理 ----------------
-  cv::Mat letterboxed;
-  float ratio = 1.f;
-  cv::Point2f pad;
-  letterbox(image, letterboxed, ratio, pad);
+  // ---------------- 1. 预处理 + TensorRT 推理 ----------------
+  // Letterbox、BGR->RGB、归一化、HWC->CHW、显存拷贝全部在 TensorRTEngine 内部完成。
+  // 这里只拿回展平后的输出，以及后处理需要的 letterbox 图和逆映射参数。
+  const InferResult result = det.engine.infer(image);
+  const cv::Mat& letterboxed = result.letterboxed;
+  const float ratio = result.letterbox_scale;
+  const cv::Point2f pad = result.letterbox_pad;
 
-  cv::Mat rgb;
-  if (SWAP_RB) {
-    cv::cvtColor(letterboxed, rgb, cv::COLOR_BGR2RGB);
-  } else {
-    rgb = letterboxed;
-  }
-
-  // 归一化到 [0, 1] 并转为 float32
-  cv::Mat f;
-  rgb.convertTo(f, CV_32F, 1.0 / 255.0);
-
-  // HWC -> NCHW：split 出 3 个通道，再依次拼进连续内存
-  std::vector<cv::Mat> planes;
-  cv::split(f, planes);
-  std::vector<float> input_data(static_cast<size_t>(3) * INPUT_H * INPUT_W);
-  const size_t plane_size = static_cast<size_t>(INPUT_H) * INPUT_W;
-  for (int c = 0; c < 3; ++c) {
-    std::memcpy(input_data.data() + c * plane_size, planes[c].ptr<float>(),
-                plane_size * sizeof(float));
-  }
-
-  // 用连续内存包装成 OpenVINO 张量，避免额外拷贝
-  ov::Tensor input_tensor(ov::element::f32, {1, 3, INPUT_H, INPUT_W}, input_data.data());
-  det.request.set_input_tensor(input_tensor);
-
-  // ---------------- 2. 推理 ----------------
-  det.request.infer();
-
-  const ov::Tensor output = det.request.get_output_tensor();  // [1, box_length, num_boxes]
-  const ov::Shape& shape = output.get_shape();
-  const int num_boxes = static_cast<int>(shape[2]);
-  const float* data = output.data<const float>();
+  // ---------------- 2. 取输出 [1, box_length, num_boxes] ----------------
+  const int num_boxes = static_cast<int>(result.shape[2]);
+  const float* data = result.data.data();
 
   // 输出按行存放：第 row 个属性、第 i 个预测框位于 data[row * num_boxes + i]
   const auto at = [data, num_boxes](int row, int i) {
