@@ -28,3 +28,6 @@
 #myself
 /exported_text
 /model
+
+# shot trace runtime output
+/logs/

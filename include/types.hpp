@@ -70,6 +70,12 @@ struct Armor {
 struct Target {
   Eigen::Vector3d position = Eigen::Vector3d::Zero();  // m，IMU稳定系中相对云台原点的目标向量
   Eigen::Vector3d velocity = Eigen::Vector3d::Zero();  // m/s，同一坐标系
+  // 本帧直接观测（PnP + 无滞后平滑）得到的板心世界坐标。
+  // 与 position 的区别：position 是 EKF 状态，跟踪机动时会滞后一帧以上；
+  // 这里的量测已用 EKF 速度补偿到本帧时刻，适合用来拟合长时间的运动模型
+  // （第五讲的正弦模型），不会把滤波滞后当成目标真的落后。
+  bool has_measured_position = false;
+  Eigen::Vector3d measured_position = Eigen::Vector3d::Zero();
   // 本帧没有直接观测，position 由跟踪模型外推得到（TEMP_LOST）。
   // 第五讲据此决定是否继续盲射；短暂遮挡时仍然保持云台预测。
   bool predicted = false;

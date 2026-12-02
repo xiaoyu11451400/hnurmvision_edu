@@ -157,6 +157,13 @@ constexpr double kSwitchRepeatMinMoveM = 0.15;
 // 相邻板深度差可达 ~0.3 m）；平移靶横向运动时距离几乎不变。
 // 用它可以区分"真的换板"与"平移机动/离群造成的板心跳变"。
 constexpr double kSwitchRangeStepM = 0.12;
+// 四板转塔换板时，新旧两块板对称分布在视线两侧（各约 ±45°），
+// 两者到相机的距离几乎相同，range_step 接近 0，只靠距离门限会把每一次
+// 真实换板都拒掉（实测 15 s 旋转测试整场进不了 spin）。再补一个几何判据：
+// 跳变向量垂直于"相机->目标"的径向（沿圆周切线，幅度 ≈ 2r·sin45° ≈ 0.30 m）。
+constexpr double kSpinJumpMinM = 0.18;
+constexpr double kSpinJumpMaxM = 0.55;
+constexpr double kSpinJumpTangentialRatio = 1.5;
 // 两次换板的最小间隔：检测本身会连续几帧报同一个新位置，间隔过短的多半是
 // 同一次跳变被重复确认，不能算作"目标在旋转"。
 constexpr double kSwitchMinIntervalSec = 0.40;
@@ -262,7 +269,9 @@ bool plateHealthy(const PlateEkf& ekf) {
   if (!ekf.initialized) return true;
   if (!ekf.x.allFinite() || !ekf.P.allFinite()) return false;
   if (!(ekf.position().norm() <= kMaxFilteredRangeM)) return false;
-  if (!(ekf.velocity().norm() <= SpinEkf::kMaxCenterSpeedMps)) return false;
+  // 平移靶的板速可以达到 1 m/s 以上，不能借用旋转靶的中心速度门限。
+  constexpr double kPlateMaxVelocityMps = 3.0;
+  if (!(ekf.velocity().norm() <= kPlateMaxVelocityMps)) return false;
   return true;
 }
 
@@ -1129,6 +1138,8 @@ void resetLock(TrackingState& state) {
   state.has_last_switch_time = false;
   state.has_pending_switch = false;
   state.has_last_confirmed_switch = false;
+  state.has_last_switch_delta = false;
+  state.last_switch_delta.setZero();
   state.plate_yaw = 0.0;
   state.omega_obs = 0.0;
   state.spin_still_frames = 0;
@@ -1244,6 +1255,7 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
   if (!calibration.valid()) return std::nullopt;
 
   const TrackPhase phase_before = state.phase;
+  state.has_measured_plate = false;
   const CameraExtrinsic extrinsic = CameraExtrinsic::fromCalibration(calibration);
   const Eigen::Matrix3d world_from_gimbal = imu_q.toRotationMatrix();
   const Eigen::Matrix3d world_from_camera = world_from_gimbal * extrinsic.R;
@@ -1290,6 +1302,18 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
   }
 
   const TruthFrame truth = buildTruthFrame(state.ground_truth);
+  // 真值装甲板中心从相机系变换到云台世界系，交给主程序写入 shot_trace，
+  // 用于"理论落点 vs 命中时刻真实位置"的事后误差分析。滤波从不读取它。
+  state.truth_armors_world.clear();
+  state.has_truth_world = false;
+  if (truth.valid) {
+    state.truth_armors_world.reserve(truth.armor_centers_camera.size());
+    for (const Eigen::Vector3d& p_camera : truth.armor_centers_camera) {
+      state.truth_armors_world.push_back(camera_world + world_from_camera * p_camera);
+    }
+    state.has_truth_world = !state.truth_armors_world.empty();
+    state.truth_world_time = state.ground_truth.timestamp;
+  }
   std::vector<ArmorObservation> candidates;
   candidates.reserve(armors.size());
   for (const Armor& armor : armors) {
@@ -1355,6 +1379,8 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
   bool measurement_used = false;
   bool board_switch = false;
   double used_yaw = 0.0;
+  // 本帧未使用量测的原因，供 TRACKING->TEMP_LOST 诊断打印。
+  const char* reject_reason = candidates.empty() ? "no_candidates" : "unassociated";
 
   // 3a. 尚未初始化：用一帧观测建立平移模型
   if (!state.plate.initialized && !state.spin.initialized) {
@@ -1365,6 +1391,8 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
       state.plate_yaw = selected->plate_yaw;
       state.omega_obs = 0.0;
       state.observation_filters[0].resetTo(selected->position_world, selected->plate_yaw);
+      state.has_measured_plate = true;
+      state.measured_plate_world = selected->position_world;
       measurement_used = true;
       used_yaw = selected->plate_yaw;
     }
@@ -1405,6 +1433,7 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
       bool confirmed_switch = false;
       bool suspicious = false;
       if (large_jump) {
+        reject_reason = "jump_pending";
         const double pending_age =
             state.has_pending_switch
                 ? std::chrono::duration<double>(timestamp - state.pending_switch_time).count()
@@ -1433,14 +1462,31 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
         //   2) 2 s 内再次出现"位置明显不同"的换板。
         const double old_range = (state.plate.position() - camera_world).norm();
         const double range_step = candidate->range_m - old_range;
-        const bool rotation_like = std::abs(range_step) > kSwitchRangeStepM;
+        // 切向跳变：旋转靶换板时板心沿圆周扫过 90°，跳变向量垂直于
+        // "相机->板"的径向；平移靶的机动/离群跳变不会有这个几何特征。
+        const Eigen::Vector3d plate_delta = candidate->position_world - state.plate.position();
+        const Eigen::Vector3d midpoint =
+            0.5 * (candidate->position_world + state.plate.position());
+        const Eigen::Vector3d radial =
+            midpoint.norm() > 1e-6 ? midpoint.normalized() : -Eigen::Vector3d::UnitZ();
+        const double radial_component = std::abs(plate_delta.dot(radial));
+        const double tangential_component =
+            (plate_delta - radial * plate_delta.dot(radial)).norm();
+        const bool peripheral_jump =
+            jump_m > kSpinJumpMinM && jump_m < kSpinJumpMaxM &&
+            tangential_component > kSpinJumpTangentialRatio * radial_component;
+        const bool rotation_like =
+            std::abs(range_step) > kSwitchRangeStepM || peripheral_jump;
         if (!rotation_like) {
           state.has_last_confirmed_switch = false;
+          state.has_last_switch_delta = false;
           state.has_pending_switch = false;
           state.plate.reset(candidate->position_world, state.plate.velocity());
           state.plate_yaw = candidate->plate_yaw;
           state.observation_filters[0].resetTo(candidate->position_world,
                                                candidate->plate_yaw);
+          state.has_measured_plate = true;
+          state.measured_plate_world = candidate->position_world;
           selected = candidate;
           selected_slot = -1;
           measurement_used = true;
@@ -1460,12 +1506,26 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
             !state.has_last_confirmed_switch ||
             (candidate->position_world - state.last_confirmed_switch_position).norm() >
                 kSwitchRepeatMinMoveM;
+        // 相邻两次换板（同一转塔、同一视角）的板心跳变应该同向且幅度相近。
+        Eigen::Vector3d switch_delta = Eigen::Vector3d::Zero();
+        if (state.has_last_confirmed_switch) {
+          switch_delta = candidate->position_world - state.last_confirmed_switch_position;
+        }
+        const bool jump_consistent =
+            !state.has_last_switch_delta || !state.has_last_confirmed_switch ||
+            (switch_delta.norm() > 1e-6 && state.last_switch_delta.norm() > 1e-6 &&
+             switch_delta.normalized().dot(state.last_switch_delta.normalized()) > 0.5 &&
+             switch_delta.norm() > 0.6 * state.last_switch_delta.norm() &&
+             switch_delta.norm() < 1.7 * state.last_switch_delta.norm());
         const bool repeated = state.has_last_confirmed_switch &&
                               since_last >= kSwitchMinIntervalSec &&
-                              since_last < kSwitchRepeatWindowSec && different_place;
+                              since_last < kSwitchRepeatWindowSec && different_place &&
+                              jump_consistent;
         state.has_last_confirmed_switch = true;
         state.last_confirmed_switch_position = candidate->position_world;
         state.last_confirmed_switch_time = timestamp;
+        state.last_switch_delta = switch_delta;
+        state.has_last_switch_delta = true;
         state.has_pending_switch = false;
         if (repeated) {
           // 换板 = 车体转过约 90°。第一次换板之后已经有间隔可用，
@@ -1497,6 +1557,8 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
           state.plate_yaw = candidate->plate_yaw;
           state.observation_filters[0].resetTo(candidate->position_world,
                                                candidate->plate_yaw);
+          state.has_measured_plate = true;
+          state.measured_plate_world = candidate->position_world;
           selected = candidate;
           selected_slot = -1;
           measurement_used = true;
@@ -1514,8 +1576,12 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
             timestamp);
         const double sigma = measurementSigma(*candidate);
         const double gate = (state.phase == TrackPhase::kTracking) ? kGateChi2 : (4.0 * kGateChi2);
-        if (state.plate.update(smoothed.position_world, sigma, gate)) {
+        const bool ekf_accepted = state.plate.update(smoothed.position_world, sigma, gate);
+        if (!ekf_accepted) reject_reason = "ekf_gate";
+        if (ekf_accepted) {
           state.plate_yaw = smoothed.yaw;
+          state.has_measured_plate = true;
+          state.measured_plate_world = smoothed.position_world;
           selected = candidate;
           selected_slot = -1;
           measurement_used = true;
@@ -1779,6 +1845,7 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
           }
           state.has_pending_switch = false;
           state.has_last_confirmed_switch = false;
+          state.has_last_switch_delta = false;
           state.phase = TrackPhase::kTracking;
           state.last_seen_time = timestamp;
           state.locked_lost_frames = 0;
@@ -1881,6 +1948,19 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
         break;
       }
       case TrackPhase::kTracking:
+        if (debugEnabled()) {
+          const double pred_yaw = state.model == TrackModel::kSpin
+                                      ? state.spin.plateAngle(state.aim_slot)
+                                      : state.plate_yaw;
+          std::fprintf(stderr,
+                       "[dbg]   TEMP_LOST trigger reason=%s cands=%zu armors=%zu class=%d "
+                       "meas_yaw=%+.2f pred_yaw=%+.2f dyaw=%+.2f pnp=%.1fmm pred=%.1fmm\n",
+                       reject_reason, candidates.size(), armors.size(), state.locked_class_id,
+                       state.last_plate_yaw, pred_yaw,
+                       wrapAngle(state.last_plate_yaw - pred_yaw),
+                       state.has_pnp_error ? state.pnp_error_mm : -1.0,
+                       state.has_prediction_error ? state.prediction_error_mm : -1.0);
+        }
         state.phase = TrackPhase::kTempLost;
         state.temp_lost_since = timestamp;
         break;
@@ -2389,6 +2469,11 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
   } else {
     target.position = state.plate.position();
     target.velocity = state.plate.velocity();
+  }
+  // 仅平移模式给出无滞后板心量测；旋转靶的板心在换板时会跳，不能拿来拟合正弦。
+  if (state.model == TrackModel::kTranslation && state.has_measured_plate) {
+    target.has_measured_position = true;
+    target.measured_position = state.measured_plate_world;
   }
   if (!target.position.allFinite() || !target.velocity.allFinite()) {
     resetLock(state);

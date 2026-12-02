@@ -1,15 +1,15 @@
 #include "lessons.hpp"
 #include "io_context.hpp"
+#include "shot_trace_logger.hpp"
 #include <opencv2/highgui.hpp>
 #include <opencv2/imgproc.hpp>
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -63,10 +63,18 @@ struct TrackingResult {
   training::TimePoint timestamp{};
   double bullet_speed = 0.0;
   double inference_ms = 0.0;
+  // /tf 真值装甲板中心（世界系），只交给 shot_trace 做离线误差分析。
+  bool has_truth_world = false;
+  training::TimePoint truth_time{};
+  std::vector<Eigen::Vector3d, Eigen::aligned_allocator<Eigen::Vector3d>> truth_world;
 };
 
 double msBetween(training::TimePoint later, training::TimePoint earlier) {
   return std::chrono::duration<double, std::milli>(later - earlier).count();
+}
+
+double secondsBetween(training::TimePoint later, training::TimePoint earlier) {
+  return std::chrono::duration<double>(later - earlier).count();
 }
 }  // namespace
 
@@ -95,26 +103,15 @@ int main(int argc, char** argv) {
   training::AimTelemetry telemetry;
   std::atomic<bool> stop{false};
 
+  // 逐发瞄准快照 + 事后弹道误差；SHOT_TRACE=1 时写 logs/shot_trace.csv。
+  training::ShotTraceLogger shot_trace(training::shot_trace_enabled(), "logs/shot_trace.csv");
+
   // ---------------- 1. 取图线程：持续 spin，保证 /image_raw 和反馈都不积压 ----------------
   std::thread capture_thread([&] {
-    bool debug = std::getenv("LESSON05_DEBUG") != nullptr;
-    auto last_log = training::Clock::now();
-    int frames_seen = 0;
-    double age_sum_ms = 0.0;
     while (!stop.load(std::memory_order_relaxed)) {
       auto input = devices.read();
       if (input) {
-        const double age_ms = msBetween(training::Clock::now(), input->timestamp);
-        ++frames_seen;
-        age_sum_ms += age_ms;
         frames.put(std::move(*input));  // 只保留最新帧，推理慢时自动丢旧帧
-        if (debug && msBetween(training::Clock::now(), last_log) >= 1000.0) {
-          std::fprintf(stderr, "[capture] fps=%d avg_age=%.1fms\n", frames_seen,
-                       age_sum_ms / std::max(frames_seen, 1));
-          last_log = training::Clock::now();
-          frames_seen = 0;
-          age_sum_ms = 0.0;
-        }
       } else {
         std::this_thread::sleep_for(kIdleSleep);
       }
@@ -147,7 +144,15 @@ int main(int argc, char** argv) {
       // 第 4 讲：EKF 估计框、250ms 预测框与左下角误差信息
       training::lesson04_draw_tracking(input.image, tracking);
 
-      results.put(TrackingResult{target, input.timestamp, input.bullet_speed, inference_ms});
+      TrackingResult out;
+      out.target = target;
+      out.timestamp = input.timestamp;
+      out.bullet_speed = input.bullet_speed;
+      out.inference_ms = inference_ms;
+      out.has_truth_world = tracking.has_truth_world;
+      out.truth_time = tracking.truth_world_time;
+      out.truth_world = tracking.truth_armors_world;
+      results.put(std::move(out));
       displays.put(std::move(input.image));
     }
   });
@@ -159,22 +164,16 @@ int main(int argc, char** argv) {
     std::uint64_t seen = 0;
     TrackingResult latest;
     bool has_result = false;
-    bool debug = std::getenv("LESSON05_DEBUG") != nullptr;
-    auto last_log = training::Clock::now();
     auto next_tick = training::Clock::now();
-    // 每秒钟统计一次开火门控各条件的通过率，用于判断"打不出去"卡在哪一环。
-    int gate_ticks = 0;
-    int gate_control = 0;
-    int gate_aligned = 0;
-    int gate_predicted = 0;
-    int gate_coast = 0;
-    int gate_shoot = 0;
 
     while (!stop.load(std::memory_order_relaxed)) {
       TrackingResult fresh;
       if (results.take_new(seen, fresh)) {
         latest = std::move(fresh);
         has_result = true;
+        if (latest.has_truth_world) {
+          shot_trace.add_truth(latest.truth_time, latest.truth_world);
+        }
       }
 
       training::AimInputs inputs;
@@ -190,55 +189,22 @@ int main(int argc, char** argv) {
       const training::Command command = training::lesson05_aiming(inputs, now, aim);
       devices.write(command);
 
+      // 预测速度优先用正弦模型在当前时刻的导数；否则用短时运动模型速度。
+      Eigen::Vector3d predicted_velocity = aim.motion_velocity;
+      if (aim.sinusoid_valid) {
+        const double w = aim.sinusoid_omega;
+        const double t = secondsBetween(now, aim.sinusoid_ref);
+        predicted_velocity =
+            aim.sinusoid_axis *
+            (w * (aim.sinusoid_sin * std::cos(w * t) - aim.sinusoid_cos * std::sin(w * t)));
+      }
+      shot_trace.update(now, command, aim.telemetry, inputs.gimbal, predicted_velocity,
+                        aim.sinusoid_valid ? aim.sinusoid_rms
+                                           : std::numeric_limits<double>::quiet_NaN());
+
       {
         std::lock_guard<std::mutex> lock(telemetry_mutex);
         telemetry = aim.telemetry;
-      }
-
-      ++gate_ticks;
-      if (aim.telemetry.control) ++gate_control;
-      if (aim.telemetry.aligned) ++gate_aligned;
-      if (aim.telemetry.target_predicted) ++gate_predicted;
-      if (aim.telemetry.coasting) ++gate_coast;
-      if (aim.telemetry.shoot) ++gate_shoot;
-
-      if (debug && msBetween(now, last_log) >= 1000.0) {
-        last_log = now;
-        std::fprintf(stderr,
-                     "[gate] ticks=%d ctrl=%d aligned=%d pred=%d coast=%d shoot=%d\n",
-                     gate_ticks, gate_control, gate_aligned, gate_predicted, gate_coast,
-                     gate_shoot);
-        gate_ticks = gate_control = gate_aligned = gate_predicted = gate_coast = gate_shoot = 0;
-        const double wall = std::chrono::duration<double>(
-                                std::chrono::system_clock::now().time_since_epoch())
-                                .count();
-        std::fprintf(stderr,
-                     "[lesson05] t=%.3f v0=%.1f dt1=%.1fms comm=%.1fms cmd=%.1fms "
-                     "inf=%.1fms tf=%.0fms d=%.2fm h=%+.2fm vest=%.2f aest=%.2f "
-                     "vekf=%.2f "
-                     "pitch=%+.1f yaw=%+.1f gerr=%.2f/%.2fdeg ctrl=%d fire=%d "
-                     "aligned=%d coast=%d pred=%d centered=%d "
-                     "tgt=(%.2f %.2f %.2f) aim=(%.2f %.2f %.2f)\n",
-                     wall, aim.telemetry.v0, aim.telemetry.obs_ms,
-                     aim.telemetry.comm_ms, aim.telemetry.cmd_ms,
-                     aim.telemetry.infer_ms,
-                     aim.telemetry.flight_s * 1000.0,
-                     aim.telemetry.distance, aim.telemetry.height,
-                     aim.telemetry.v_est, aim.telemetry.a_est,
-                     aim.telemetry.v_target,
-                     aim.telemetry.pitch_deg, aim.telemetry.yaw_deg,
-                     aim.telemetry.yaw_err_deg, aim.telemetry.pitch_err_deg,
-                     static_cast<int>(aim.telemetry.control),
-                     static_cast<int>(aim.telemetry.shoot),
-                     static_cast<int>(aim.telemetry.aligned),
-                     static_cast<int>(aim.telemetry.coasting),
-                     static_cast<int>(aim.telemetry.target_predicted),
-                     static_cast<int>(aim.telemetry.centered),
-                     aim.telemetry.target_position.x(),
-                     aim.telemetry.target_position.y(),
-                     aim.telemetry.target_position.z(),
-                     aim.telemetry.aim_point.x(), aim.telemetry.aim_point.y(),
-                     aim.telemetry.aim_point.z());
       }
 
       next_tick += kControlPeriod;

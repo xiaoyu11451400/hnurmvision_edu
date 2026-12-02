@@ -155,6 +155,8 @@ struct AimState {
   struct MotionSample {
     TimePoint time{};
     Eigen::Vector3d position = Eigen::Vector3d::Zero();
+    // 该样本时刻的估计速度（第五讲用于校验正弦模型的频率是否合理）。
+    Eigen::Vector3d velocity = Eigen::Vector3d::Zero();
   };
   std::deque<MotionSample> motion_samples;
   bool has_motion = false;
@@ -169,10 +171,19 @@ struct AimState {
   // 静止->运动 的切换检测：考核换靶后旧的静止靶会停在同一位置，
   // 仅靠位置跳变识别不到；用"长时间静止后突然运动"作为换靶信号清空正弦历史。
   // 本次换靶/开始运动的时刻：用于 T=0~2s / 2~5s / >5s 的分段策略。
-  bool has_maneuver_start = false;
-  TimePoint maneuver_start{};
   bool still_active = false;
   TimePoint still_since{};
+  // 最近一次"明显运动"（速度>0.3 m/s）的时刻。往复靶在折返点也会短暂
+  // 静止，不能把它误判成"换了一辆静止靶"而清空正弦历史；只有距离上一次
+  // 明显运动已经很久，才认为是从静止靶切换到运动靶。
+  bool has_last_fast_time = false;
+  TimePoint last_fast_time{};
+  // 正弦历史的大跳变确认：单帧 >0.5 m 的跳变绝大多数是 PnP 离群/背景误检。
+  // 若下一帧仍出现在新位置附近，才认定为真实换靶/重捕并清空历史；否则只丢弃
+  // 这一帧离群样本，早已收敛的正弦模型不受影响（否则会"抖一下"重新学 2.5 s）。
+  bool has_sine_pending_jump = false;
+  Eigen::Vector3d sine_pending_jump_position = Eigen::Vector3d::Zero();
+  TimePoint sine_pending_jump_time{};
   bool sinusoid_valid = false;
   TimePoint sinusoid_ref{};
   Eigen::Vector3d sinusoid_center = Eigen::Vector3d::Zero();

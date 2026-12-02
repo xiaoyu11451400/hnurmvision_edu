@@ -160,9 +160,11 @@ struct SpinEkf {
   static constexpr double kMinRadiusM = 0.08;
   static constexpr double kMaxRadiusM = 0.45;
   static constexpr double kMaxOmegaRadps = 10.0;
-  // 旋转靶（小陀螺）的平移速度通常很小；速度不可观，若不强约束，
-  // 板位置噪声会被解释成车体平移，中心/速度越跑越远（"飞出去"）。
-  static constexpr double kMaxCenterSpeedMps = 0.80;
+  // 旋转靶（小陀螺）在原地转，车体中心不移动。速度状态不可观；门限放宽到
+  // 0.8 m/s 时，换板引起的位置跳变会被当成车体平移，中心在丢靶外推的
+  // 一两秒里能漂出 1~2 m（实测 c 从 -3.1 跑到 -4.9）。这里压到 0.10 m/s，
+  // 速度只用于吸收量测噪声，不再能解释换板跳变。
+  static constexpr double kMaxCenterSpeedMps = 0.10;
 
   Vec9 x = Vec9::Zero();
   Mat9 P = Mat9::Identity();
@@ -380,6 +382,16 @@ struct TrackingState {
   bool has_last_confirmed_switch = false;
   Eigen::Vector3d last_confirmed_switch_position = Eigen::Vector3d::Zero();
   TimePoint last_confirmed_switch_time{};
+  // 上一次换板的位移向量。四板转塔的板心总在视线前 ±45° 之间跳动，连续
+  // 两次换板的跳变方向/幅度几乎相同；平移靶的偶发误检跳变方向随机。
+  // 用它排除"碰巧两次大跳变"造成的误进 spin。
+  bool has_last_switch_delta = false;
+  Eigen::Vector3d last_switch_delta = Eigen::Vector3d::Zero();
+
+  // ---- 本帧的板心直接量测（无滞后平滑后的世界坐标）----
+  // 每帧开头清空；只有真正用了一帧观测（含初始化/换板）才置位。
+  bool has_measured_plate = false;
+  Eigen::Vector3d measured_plate_world = Eigen::Vector3d::Zero();
 
   // ---- 跟踪模型 ----
   TrackModel model = TrackModel::kTranslation;
@@ -476,10 +488,14 @@ struct TrackingState {
   bool has_predicted_box = false;
   std::array<cv::Point2f, 4> predicted_box{};
 
-  // ---- 真值（仅显示误差，不参与滤波） ----
+  // ---- 真值（仅显示误差/离线分析，不参与滤波） ----
   GroundTruth ground_truth;
   bool has_truth_bias = false;
   Eigen::Vector3d truth_bias_camera = Eigen::Vector3d::Zero();
+  // 本帧 /tf 真值装甲板中心，已变换到云台世界系；供 shot_trace 事后弹道分析。
+  std::vector<Eigen::Vector3d, Eigen::aligned_allocator<Eigen::Vector3d>> truth_armors_world;
+  bool has_truth_world = false;
+  TimePoint truth_world_time{};
 };
 
 }  // namespace training

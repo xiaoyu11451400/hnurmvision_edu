@@ -2,6 +2,7 @@
 
 #include <opencv2/core.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -10,9 +11,13 @@
 namespace training {
 
 // 一次 TensorRT 推理的完整结果。
+// 注意：data / letterboxed 指向引擎内部复用的缓冲区，只在“下一次 infer() 之前”有效。
+// 这样每帧不再为 ~8400x26 的输出分配、清零、拷贝一个 std::vector<float>。
 struct InferResult {
   // 网络输出，按 [1, box_length, num_boxes] 展平存放（row-major）。
-  std::vector<float> data;
+  // FP32 引擎时直接指向锁页显存回拷缓冲区；FP16 时指向引擎内部的转换缓冲。
+  const float* data = nullptr;
+  size_t size = 0;
   // 输出张量形状，例如 {1, 26, 8400}。
   std::vector<int64_t> shape;
   // 预处理时生成的 640x640 letterbox 图（BGR，灰边 114），

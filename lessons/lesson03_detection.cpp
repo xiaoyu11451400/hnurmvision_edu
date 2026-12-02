@@ -77,29 +77,32 @@ constexpr int BAR_MIN_PIXELS = 3;        // 原图里至少要有这么多灯条
 // 构造一次、反复 infer()，不会在每帧重新 malloc。
 struct Detector {
   TensorRTEngine engine;
-  int box_length = 0;       // 每个预测框的输出长度
+  int box_length = 0;       // 每个预测框的属性数（含 4 坐标 + 类别 + 关键点）
   int num_classes = 0;      // 类别数（从输出维度推导）
-  int kpt_offset = 0;       // 关键点在输出中的起始行
+  int kpt_offset = 0;       // 关键点在属性中的起始索引
+  int num_boxes = 0;        // 候选框数量（通常 8400）
+  bool transposed = false;  // true => 输出布局为 [1, num_boxes, box_length]
 
   Detector() : engine(MODEL_PATH) {
-    // 输出形状为 [1, box_length, num_boxes]，例如 [1, 26, 8400]
+    // YOLO 常见两种布局：[1, attrs, boxes] 或 [1, boxes, attrs]。
+    // 候选框数（8400）远大于属性数（26），用较大的一维当 boxes，自动兼容两种。
     const std::vector<int64_t>& shape = engine.outputShape();
     if (shape.size() != 3 || shape[1] <= 0 || shape[2] <= 0) {
-      throw std::runtime_error("[lesson03] 模型输出形状必须是静态的 [1, N, num_boxes]");
+      throw std::runtime_error("[lesson03] 模型输出形状必须是静态的 [1, A, B]");
     }
-    if (shape[2] <= shape[1]) {
-      throw std::runtime_error(
-          "[lesson03] 输出形状疑似为 [1, num_boxes, N]，请确认模型导出为 [1, N, num_boxes]");
-    }
-    box_length = static_cast<int>(shape[1]);
+    transposed = shape[1] > shape[2];
+    num_boxes = static_cast<int>(transposed ? shape[1] : shape[2]);
+    box_length = static_cast<int>(transposed ? shape[2] : shape[1]);
     // 输出布局：4(xywh) + num_classes(各类别分数) + 8(4 个关键点 xy)
     num_classes = box_length - 4 - 2 * NUM_KEYPOINTS;
     kpt_offset = 4 + num_classes;
     if (num_classes <= 0) {
       throw std::runtime_error("[lesson03] 模型输出维度异常: " + std::to_string(box_length));
     }
-    std::cerr << "[lesson03] 模型输出每行 " << box_length << " 个值（" << num_classes
-              << " 类），关键点从索引 " << kpt_offset << " 开始\n";
+    std::cerr << "[lesson03] 输出布局 [1, " << (transposed ? num_boxes : box_length) << ", "
+              << (transposed ? box_length : num_boxes) << "]（"
+              << (transposed ? "boxes-major" : "attrs-major") << "），每框 " << box_length
+              << " 个值（" << num_classes << " 类），关键点从索引 " << kpt_offset << " 开始\n";
   }
 };
 
@@ -386,13 +389,19 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image) {
   const float ratio = result.letterbox_scale;
   const cv::Point2f pad = result.letterbox_pad;
 
-  // ---------------- 2. 取输出 [1, box_length, num_boxes] ----------------
-  const int num_boxes = static_cast<int>(result.shape[2]);
-  const float* data = result.data.data();
+  // ---------------- 2. 取输出，兼容 [1, A, 8400] / [1, 8400, A] ----------------
+  // Detector 构造时已经从形状判断好布局，这里只按布局取第 row 个属性、第 i 个框。
+  const int num_boxes = det.num_boxes;
+  const bool transposed = det.transposed;
+  const int attr_stride = det.box_length;
+  const float* data = result.data;
+  if (result.size != static_cast<size_t>(num_boxes) * attr_stride) {
+    throw std::runtime_error("[lesson03] 输出元素数与形状不一致");
+  }
 
-  // 输出按行存放：第 row 个属性、第 i 个预测框位于 data[row * num_boxes + i]
-  const auto at = [data, num_boxes](int row, int i) {
-    return data[static_cast<size_t>(row) * num_boxes + i];
+  const auto at = [data, num_boxes, transposed, attr_stride](int row, int i) {
+    return transposed ? data[static_cast<size_t>(i) * attr_stride + row]
+                      : data[static_cast<size_t>(row) * num_boxes + i];
   };
 
   // Letterbox 逆映射：x_in = x_orig * ratio + pad.x  =>  x_orig = (x_in - pad.x) / ratio
@@ -412,7 +421,7 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image) {
   // ---------------- 调试：神经网络原始输出 ----------------
   // 设置环境变量 LESSON03_DEBUG=1 后，每帧打印"过阈值前"得分最高的若干候选，
   // 用来判断网络到底是没认出来（最高分都很低），还是认出来了但被阈值/类别过滤掉。
-  const bool debug = std::getenv("LESSON03_DEBUG") != nullptr;
+  static const bool debug = std::getenv("LESSON03_DEBUG") != nullptr;
   float debug_top_score = 0.f;
   int debug_top_class = -1;
   int debug_above_threshold = 0;
@@ -554,6 +563,20 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image) {
   // 实测不重排时平均角点误差从 6.5px 增大到 34.8px。
   constexpr int kCornerOrder[NUM_KEYPOINTS] = {0, 3, 2, 1};
 
+  // 角点亚像素精修：网络关键点有 1~3 px 的抖动，直接送 PnP 会让测距和姿态
+  // 一起抖。在原始分辨率灰度图上做 cornerSubPix（窗口 3 px），并限幅：
+  // 精修位移超过 3 px 说明滑到了别的边缘，宁可保留网络输出。
+  // 灰度图只转换一次，整帧成本约 1 ms。
+  constexpr bool kRefineCorners = true;
+  cv::Mat gray;
+  if (kRefineCorners && !image.empty() && keep.size() > 0) {
+    if (image.channels() == 3) {
+      cv::cvtColor(image, gray, cv::COLOR_BGR2GRAY);
+    } else if (image.channels() == 1) {
+      gray = image;
+    }
+  }
+
   armors.reserve(keep.size());
   for (const int idx : keep) {
     const Detection& d = detections[idx];
@@ -563,6 +586,23 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image) {
     armor.class_id = d.class_id;
     for (int k = 0; k < NUM_KEYPOINTS; ++k) {
       armor.corners[k] = toOriginal(d.kpts[kCornerOrder[k]]);
+    }
+
+    if (!gray.empty()) {
+      std::vector<cv::Point2f> refined(armor.corners.begin(), armor.corners.end());
+      cv::cornerSubPix(
+          gray, refined, cv::Size(3, 3), cv::Size(-1, -1),
+          cv::TermCriteria(cv::TermCriteria::EPS | cv::TermCriteria::COUNT, 12, 0.05));
+      bool shift_ok = true;
+      for (int k = 0; k < NUM_KEYPOINTS; ++k) {
+        if (cv::norm(refined[k] - armor.corners[k]) > 3.0f) {
+          shift_ok = false;
+          break;
+        }
+      }
+      if (shift_ok) {
+        for (int k = 0; k < NUM_KEYPOINTS; ++k) armor.corners[k] = refined[k];
+      }
     }
 
     // 大小板判断：Pose 模型不直接输出该属性，这里按角点包围框的宽高比近似：

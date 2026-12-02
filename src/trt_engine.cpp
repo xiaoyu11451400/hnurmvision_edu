@@ -103,6 +103,16 @@ struct TensorRTEngine::Impl {
   void* host_input = nullptr;
   void* host_output = nullptr;
 
+  // CPU 侧复用缓冲：每帧只做 resize/cvtColor/convertTo，尺寸匹配时 OpenCV 不再重新分配
+  cv::Mat letterbox_buf;
+  cv::Mat resized_buf;
+  cv::Mat rgb_buf;
+  cv::Mat float_buf;
+  // 直接包住 host_input 的三个平面：cv::split 写入锁页内存，省掉一次 4.9MB memcpy
+  std::vector<cv::Mat> chw_planes;
+  // FP16 输出转换缓冲
+  std::vector<float> fp32_output;
+
   ~Impl() {
     // TensorRT 10 起统一用 delete 释放接口对象
     delete context;
@@ -214,6 +224,20 @@ TensorRTEngine::TensorRTEngine(const std::string& engine_path, int device_id)
     throw std::runtime_error("[trt] setTensorAddress(output) 失败");
   }
 
+  // 预处理缓冲只在这里建一次；chw_planes 直接包住锁页输入内存
+  d.letterbox_buf = cv::Mat(d.input_h, d.input_w, CV_8UC3, cv::Scalar(114, 114, 114));
+  if (d.input_type == nvinfer1::DataType::kFLOAT) {
+    d.chw_planes.reserve(3);
+    for (int c = 0; c < 3; ++c) {
+      d.chw_planes.emplace_back(
+          d.input_h, d.input_w, CV_32F,
+          static_cast<float*>(d.host_input) + static_cast<size_t>(c) * d.input_h * d.input_w);
+    }
+  }
+  if (d.output_type == nvinfer1::DataType::kHALF) {
+    d.fp32_output.resize(d.output_elems);
+  }
+
   std::fprintf(stderr,
                "[trt] 引擎已加载: input='%s' [1,3,%d,%d] %s, output='%s' %d 维 %s\n",
                d.input_name.c_str(), d.input_h, d.input_w,
@@ -236,35 +260,29 @@ InferResult TensorRTEngine::infer(const cv::Mat& bgr) {
   }
 
   // ---------------- 1. Letterbox：保持比例缩放到 640x640，灰边填充 ----------------
+  // 全部复用构造时申请好的 Mat，尺寸不变时 OpenCV 不会重新分配内存。
   const float ratio = std::min(static_cast<float>(d.input_w) / bgr.cols,
                                static_cast<float>(d.input_h) / bgr.rows);
   const int new_w = static_cast<int>(std::round(bgr.cols * ratio));
   const int new_h = static_cast<int>(std::round(bgr.rows * ratio));
   const cv::Point2f pad((d.input_w - new_w) / 2.f, (d.input_h - new_h) / 2.f);
 
-  cv::Mat resized;
-  cv::resize(bgr, resized, cv::Size(new_w, new_h), 0, 0, cv::INTER_LINEAR);
-  cv::Mat letterboxed(d.input_h, d.input_w, CV_8UC3, cv::Scalar(114, 114, 114));
-  resized.copyTo(letterboxed(
+  d.letterbox_buf.setTo(cv::Scalar(114, 114, 114));
+  cv::resize(bgr, d.resized_buf, cv::Size(new_w, new_h), 0, 0, cv::INTER_LINEAR);
+  d.resized_buf.copyTo(d.letterbox_buf(
       cv::Rect(static_cast<int>(pad.x), static_cast<int>(pad.y), new_w, new_h)));
 
   // ---------------- 2. BGR->RGB、归一化、HWC->CHW ----------------
-  cv::Mat rgb;
-  cv::cvtColor(letterboxed, rgb, cv::COLOR_BGR2RGB);
-  cv::Mat f;
-  rgb.convertTo(f, CV_32FC3, 1.0 / 255.0);
+  cv::cvtColor(d.letterbox_buf, d.rgb_buf, cv::COLOR_BGR2RGB);
+  d.rgb_buf.convertTo(d.float_buf, CV_32F, 1.0 / 255.0);
 
-  std::vector<cv::Mat> planes;
-  cv::split(f, planes);
   const size_t plane_size = static_cast<size_t>(d.input_h) * d.input_w;
-
   if (d.input_type == nvinfer1::DataType::kFLOAT) {
-    float* dst = static_cast<float*>(d.host_input);
-    for (int c = 0; c < 3; ++c) {
-      std::memcpy(dst + c * plane_size, planes[c].ptr<float>(),
-                  plane_size * sizeof(float));
-    }
+    // chw_planes 直接包住锁页 host_input：split 写进去，省掉一次 4.9MB memcpy
+    cv::split(d.float_buf, d.chw_planes);
   } else {
+    std::vector<cv::Mat> planes;
+    cv::split(d.float_buf, planes);
     __half* dst = static_cast<__half*>(d.host_input);
     for (int c = 0; c < 3; ++c) {
       const float* src = planes[c].ptr<float>();
@@ -284,21 +302,25 @@ InferResult TensorRTEngine::infer(const cv::Mat& bgr) {
                                  cudaMemcpyDeviceToHost, d.stream));
   TRT_CUDA_CHECK(cudaStreamSynchronize(d.stream));
 
-  // ---------------- 4. 结果拷回 vector<float> ----------------
+  // ---------------- 4. 结果返回（零拷贝） ----------------
+  // FP32 直接指向锁页回拷缓冲区；FP16 转进预分配的 fp32_output。
+  // 结果在下一次 infer() 之前有效。
   InferResult result;
   result.shape = d.output_shape;
-  result.data.resize(d.output_elems);
+  result.size = d.output_elems;
   if (d.output_type == nvinfer1::DataType::kFLOAT) {
-    std::memcpy(result.data.data(), d.host_output, d.output_bytes);
+    result.data = static_cast<const float*>(d.host_output);
   } else {
     const __half* src = static_cast<const __half*>(d.host_output);
     for (size_t i = 0; i < d.output_elems; ++i) {
-      result.data[i] = __half2float(src[i]);
+      d.fp32_output[i] = __half2float(src[i]);
     }
+    result.data = d.fp32_output.data();
   }
-  result.letterboxed = letterboxed;
+  result.letterboxed = d.letterbox_buf;
   result.letterbox_scale = ratio;
   result.letterbox_pad = pad;
+
   return result;
 }
 

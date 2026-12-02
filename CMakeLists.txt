@@ -91,6 +91,7 @@ add_library(training_lessons
   lessons/lesson03_detection.cpp
   lessons/lesson04_tracking.cpp
   lessons/lesson05_aiming.cpp
+  src/shot_trace_logger.cpp
   src/trt_engine.cpp)
 # 第三讲检测使用 TensorRT 原生 C++ API 推理
 target_include_directories(training_lessons PUBLIC include
