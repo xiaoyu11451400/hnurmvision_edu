@@ -216,6 +216,10 @@ constexpr double kFireAlignRad = 0.35 * kPi / 180.0;  // 开火所需的云台�
 // 运动平稳（中段、速度稳定、拟合可信）时放宽对准门限：此时预测误差本身很小，
 // 云台跟随误差是主要残差，放宽能把射频打满；折返/急停附近仍用严格门限。
 constexpr double kFireAlignRelaxedRad = 1.10 * kPi / 180.0;
+// 正弦爆发期的"倾泻"门限。之前 spray 完全绕过对准门控，云台瞬时被甩开时
+// 也照样开火（实测 1.8% 的弹在对准时偏差 >1.1°，最大 2.1°），直接变成脱靶。
+// 保留一个宽松门限：正常正弦跟踪时 |err|<0.3°，射频不受影响；只挡掉瞬态。
+constexpr double kFireAlignSprayRad = 0.80 * kPi / 180.0;
 constexpr double kSmoothMinSpeedMps = 0.25;
 constexpr double kSmoothMaxAccelMps2 = 0.35;
 // 平稳段允许最多少帧外推后开火（TEMP_LOST 的单帧外推仍可用）。
@@ -236,7 +240,7 @@ constexpr double kFireDelaySec = 0.0;                 // 仿真无电控/摩擦�
 // 取结果）的标定补偿。竖直偏置修正后重新扫描 0/10/15/25/35/50 ms（15 s、
 // 1 m/s、每档 3~7 次，后段做了 0/15 ms 交替对比）：15 ms 的命中率和 DPS
 // 都最好（0 ms 均值 78.9%/69.1，15 ms 81.6%/75.2，35 ms 起明显变差）。
-constexpr double kExtraLeadLatencySec = 0.015;
+constexpr double kExtraLeadLatencySec = 0.035;
 // 速度相关的动态时间补偿：预测时刻 = now + 飞行 + 标定延迟 + K·vx。
 // 正弦靶中段速度最大、两端最小，固定延迟会留下方向/相位相关的残差。
 // K 的单位是 s/(m/s)：K=0.004 即 1 m/s 时再多提前 4 ms（15 ms 下 0/0.004
@@ -812,6 +816,9 @@ void AimState::reset() {
   still_since = TimePoint{};
   static_active = false;
   static_since = TimePoint{};
+  has_lead_filter = false;
+  filtered_flight_s = 0.0;
+  filtered_vx = 0.0;
   has_last_fast_time = false;
   last_fast_time = TimePoint{};
   sinusoid_rms = 1.0;
@@ -1285,24 +1292,47 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
     if (error < kFixpointToleranceSec) break;
   }
 
+  // ---- 输入低通：只平滑"喂给公式"的飞行时间和横向速度 ----
+  // 单帧 PnP 距离/速度抖动会被 t_fly 和动态提前量放大成毫米~厘米级偏差；
+  // EMA(alpha=0.2) + 20% 野值丢弃。最终下发的云台角仍由当前几何解算，
+  // 只是公式输入更稳。超过 0.5 s 没有新数据（换靶/重捕）则直接重置。
+  if (solvable) {
+    const bool reset_filter = !state.has_lead_filter ||
+                              secondsBetween(target_time, state.lead_filter_time) > 0.5;
+    if (reset_filter) {
+      state.filtered_flight_s = flight_time;
+      state.filtered_vx = motion_velocity.x();
+      state.has_lead_filter = true;
+    } else {
+      const double previous = state.filtered_flight_s;
+      if (std::abs(flight_time - previous) <= 0.20 * std::max(previous, 0.02)) {
+        state.filtered_flight_s = 0.8 * previous + 0.2 * flight_time;
+      }
+      state.filtered_vx = 0.8 * state.filtered_vx + 0.2 * motion_velocity.x();
+    }
+    state.lead_filter_time = target_time;
+  }
+  const double aim_flight = state.has_lead_filter ? state.filtered_flight_s : flight_time;
+  const double aim_vx = state.has_lead_filter ? state.filtered_vx : motion_velocity.x();
+
   if (solvable) {
     // 用收敛后的 t_f 再算一次命中点；弹道对 t_f 的依赖很弱，不需要再迭代。
     if (sine_active) {
-      const Eigen::Vector3d sine_point = sinusoidAimPoint(flight_time);
+      const Eigen::Vector3d sine_point = sinusoidAimPoint(aim_flight);
       if (sine_blend >= 0.999) {
         aim_point = sine_point;
       } else {
-        const double tau = anchor_gap + lead_base + flight_time +
-                          dynamicLeadSec(motion_velocity.x());
+        const double tau = anchor_gap + lead_base + aim_flight +
+                          dynamicLeadSec(aim_vx);
         const Eigen::Vector3d linear_point =
             motion_position + motion_velocity * tau + 0.5 * motion_acceleration * tau * tau;
         aim_point = (1.0 - sine_blend) * linear_point + sine_blend * sine_point;
       }
     } else if (target.spin_valid) {
-      aim_point = spinAimPoint(flight_time);
+      aim_point = spinAimPoint(aim_flight);
     } else {
-      const double tau = anchor_gap + lead_base + flight_time +
-                          dynamicLeadSec(motion_velocity.x());
+      const double tau = anchor_gap + lead_base + aim_flight +
+                          dynamicLeadSec(aim_vx);
       aim_point = motion_position + motion_velocity * tau +
                   0.5 * motion_acceleration * tau * tau;
     }
@@ -1379,8 +1409,9 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
     // 但多出来的弹多数是在云台真正偏离 1~3°（换向段）时打出的，
     // 命中率从 94% 掉到 80%，DPS 反而下降。因此保留"当前反馈对准"判断；
     // 角速度仍保留在状态里供调试/后续前馈使用。
-    aligned = spray || (std::abs(yaw_error) <= align_tolerance &&
-                        std::abs(pitch_error) <= align_tolerance);
+    const double tolerant = spray ? std::max(align_tolerance, kFireAlignSprayRad * gate_scale)
+                                  : align_tolerance;
+    aligned = std::abs(yaw_error) <= tolerant && std::abs(pitch_error) <= tolerant;
     tel.gimbal_yaw_deg = inputs.gimbal.yaw * 180.0 / kPi;
     tel.gimbal_pitch_deg = inputs.gimbal.pitch * 180.0 / kPi;
     tel.yaw_err_deg = yaw_error * 180.0 / kPi;

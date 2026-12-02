@@ -180,6 +180,12 @@ struct AimState {
   bool static_active = false;
   TimePoint static_since{};
   bool static_reported = false;
+  // 送进动态公式的输入低通（EMA alpha=0.2）+ 20% 野值丢弃。
+  // 只平滑"公式输入"，不改变最终下发的云台角。
+  bool has_lead_filter = false;
+  double filtered_flight_s = 0.0;
+  double filtered_vx = 0.0;
+  TimePoint lead_filter_time{};
   // 最近一次"明显运动"（速度>0.3 m/s）的时刻。往复靶在折返点也会短暂
   // 静止，不能把它误判成"换了一辆静止靶"而清空正弦历史；只有距离上一次
   // 明显运动已经很久，才认为是从静止靶切换到运动靶。
