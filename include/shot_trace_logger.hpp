@@ -61,6 +61,8 @@ class ShotTraceLogger {
     double bullet_speed = 0.0;
     double flight_s = 0.0;
     double range_m = 0.0;
+    bool has_launch = false;
+    Eigen::Vector3d launch = Eigen::Vector3d::Zero();
     double yaw_diff_deg = 0.0;
     double pitch_diff_deg = 0.0;
     Eigen::Vector3d impact = Eigen::Vector3d::Zero();

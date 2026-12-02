@@ -111,6 +111,9 @@ struct AimTelemetry {
 
   Eigen::Vector3d aim_point = Eigen::Vector3d::Zero();
   Eigen::Vector3d target_position = Eigen::Vector3d::Zero();
+  // 本帧弹道解算实际使用的出膛点（世界系，原点=云台原点）。
+  bool has_launch_point = false;
+  Eigen::Vector3d launch_point = Eigen::Vector3d::Zero();
   double target_age_ms = 0.0;
 };
 
@@ -173,6 +176,10 @@ struct AimState {
   // 本次换靶/开始运动的时刻：用于 T=0~2s / 2~5s / >5s 的分段策略。
   bool still_active = false;
   TimePoint still_since{};
+  // 绝对静止（量测位置在 0.4~0.6 s 内几乎不动）的持续计时：静止时禁止外推。
+  bool static_active = false;
+  TimePoint static_since{};
+  bool static_reported = false;
   // 最近一次"明显运动"（速度>0.3 m/s）的时刻。往复靶在折返点也会短暂
   // 静止，不能把它误判成"换了一辆静止靶"而清空正弦历史；只有距离上一次
   // 明显运动已经很久，才认为是从静止靶切换到运动靶。

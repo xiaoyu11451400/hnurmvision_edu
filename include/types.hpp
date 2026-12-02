@@ -91,6 +91,12 @@ struct Target {
   double spin_radius = 0.0;
   double spin_theta = 0.0;
   double spin_omega = 0.0;
+
+  // 枪口在世界系（原点=云台原点）的位置，来自仿真 /tf 的 gimbal_link->muzzle。
+  // 弹道解算必须从真实出膛点起算；固定在代码里的高度补偿只在标定距离下成立，
+  // 这里改为每帧按当前云台姿态实时旋转换算。TF 不可用时为空（原点兜底）。
+  bool has_muzzle_offset = false;
+  Eigen::Vector3d muzzle_offset = Eigen::Vector3d::Zero();
 };
 
 // 第五讲输出：绝对角使用 rad，IO 边界统一转换单位和方向。

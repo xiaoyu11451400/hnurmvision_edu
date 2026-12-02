@@ -152,12 +152,10 @@ Eigen::Vector3d ShotTraceLogger::compute_impact(const Shot& shot) const {
                                  shot.bullet_speed * cp * std::sin(yaw),
                                  shot.bullet_speed * sp);
   const double t = shot.flight_s;
-  // 仿真的弹丸从 vehicle.glb 的 SHOT_DIRECTION 节点出膛，比相机光心（世界系
-  // 原点）高约 47 mm；不补这一项，静态段会看到 truth_z - impact_z ≈ -47 mm
-  // 的固定偏置。与 lesson05 的 kLaunchHeightOffsetM 是同一标定量。
-  constexpr double kLaunchHeightM = -0.050;
-  return velocity * t + Eigen::Vector3d(0.0, 0.0,
-                                        kLaunchHeightM - 0.5 * kGravity * t * t);
+  // 从真实出膛点起算（/tf gimbal_link->muzzle，第五讲每帧按云台姿态旋转）。
+  // 拿不到 TF 时退回云台原点。
+  const Eigen::Vector3d origin = shot.has_launch ? shot.launch : Eigen::Vector3d::Zero();
+  return origin + velocity * t + Eigen::Vector3d(0.0, 0.0, -0.5 * kGravity * t * t);
 }
 
 void ShotTraceLogger::update(TimePoint now, const Command& command,
@@ -233,6 +231,8 @@ void ShotTraceLogger::update(TimePoint now, const Command& command,
                                        : std::numeric_limits<double>::quiet_NaN();
   shot.bullet_speed = telemetry.v0;
   shot.flight_s = telemetry.flight_s;
+  shot.has_launch = telemetry.has_launch_point;
+  shot.launch = telemetry.launch_point;
   shot.range_m = telemetry.aim_point.norm();
   shot.yaw_diff_deg =
       gimbal.valid ? wrapPi(command.yaw - gimbal.yaw) * 180.0 / kPi

@@ -232,13 +232,6 @@ constexpr double kReacquireConsistencyM = 0.30;       // 连续两帧候选的�
 constexpr double kPendingWindowSec = 0.25;
 constexpr int kReacquireConfirmFrames = 2;
 constexpr double kFireDelaySec = 0.0;                 // 仿真无电控/摩擦轮发弹延时
-// 发射点相对"虚拟原点（PnP 外参 t=0 的相机光心）"的高度补偿。
-// 仿真的弹丸从 vehicle.glb 的 SHOT_DIRECTION 节点出膛，比这个虚拟原点低约
-// 50 mm；弹道解算若按"从原点发射"处理，整条弹道会低 50 mm，子弹一直打在
-// 装甲板下沿（逐发日志里理论落点与 /tf 真值差 -47 mm，命中点日志 y 也在板
-// 下缘）。把解算高度抬高 50 mm 后，命中点回到板中心。
-// 与参考 trajectory.cpp 的 g 值差异无关（9.7833 vs 9.81，<0.2 mm）。
-constexpr double kLaunchHeightOffsetM = -0.050;
 // 链路里无法直接测到的那一段（图像回读/发布、DDS 排队、云台响应、控制线程
 // 取结果）的标定补偿。竖直偏置修正后重新扫描 0/10/15/25/35/50 ms（15 s、
 // 1 m/s、每档 3~7 次，后段做了 0/15 ms 交替对比）：15 ms 的命中率和 DPS
@@ -288,6 +281,13 @@ constexpr double kMotionMaxVelocityErrorMps = 0.45;
 // 小于这个速度按静止处理：静止靶的 EKF 速度本身有几厘米/秒的噪声，
 // 外推 0.3 s 会变成好几厘米的横向偏差。
 constexpr double kVelocityDeadbandMps = 0.20;
+// ---- 绝对静止判定（防守）----
+// 只看 EKF 速度不够：刚换靶/丢帧后 EKF 会给静止靶算出 0.2 m/s 量级的假速度，
+// 外推 200~250 ms 就会把预测框甩出十几厘米。这里用"最近 0.4~0.6 s 的量测位置
+// 几乎不动"来判定静止，并禁止一切外推。
+constexpr double kStaticDisplacementM = 0.090;  // 窗口内相对最新点的最大偏移（含 PnP 测距噪声）
+constexpr double kStaticMinSpanSec = 0.40;
+constexpr double kStaticHoldSec = 0.50;
 
 // 往复正弦模型参数。平移靶是"1 m/s 往复"的固定轨迹，端点速度为零，
 // 任何基于瞬时速度的线性/二次外推在换向端都会系统性地向外多打。
@@ -810,6 +810,8 @@ void AimState::reset() {
 
   still_active = false;
   still_since = TimePoint{};
+  static_active = false;
+  static_since = TimePoint{};
   has_last_fast_time = false;
   last_fast_time = TimePoint{};
   sinusoid_rms = 1.0;
@@ -1043,7 +1045,7 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
 
   // 预测锚点：最近一次直接观测（含二次项）；TEMP_LOST 时也继续用它外推。
   const bool motion_ready = state.has_motion;
-  const Eigen::Vector3d motion_position =
+  Eigen::Vector3d motion_position =
       motion_ready ? state.motion_position : target.position;
   // 速度优先用二次拟合（补 EKF 的相位滞后）；拟合不可信时 updateMotionModel
   // 会保留第四讲 EKF 速度作为兜底。二次项已阻尼/限幅。
@@ -1059,6 +1061,56 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
   if (target.velocity.norm() < kVelocityDeadbandMps) {
     motion_velocity.setZero();
     motion_acceleration.setZero();
+  }
+
+  // ---- 绝对静止判定：用位移，不用 EKF 速度 ----
+  bool measured_still = false;
+  double still_span = 0.0;
+  double still_disp = 0.0;
+  const bool was_static = state.static_active;
+  if (state.motion_samples.size() >= 4) {
+    const auto& last = state.motion_samples.back();
+    still_span = secondsBetween(last.time, state.motion_samples.front().time);
+    // 锁定后放宽对窗口长度的要求：短暂掉帧时仍保持静止判定。
+    const double min_span = was_static ? 0.20 : kStaticMinSpanSec;
+    if (still_span >= min_span) {
+      for (const auto& sample : state.motion_samples) {
+        still_disp = std::max(still_disp, (sample.position - last.position).norm());
+      }
+      // 带滞回：锁定后放宽到 1.8 倍才解锁，避免在阈值附近反复 LOCK/UNLOCK。
+      const double threshold = was_static ? 1.8 * kStaticDisplacementM : kStaticDisplacementM;
+      measured_still = still_disp < threshold;
+    } else if (was_static) {
+      measured_still = true;  // 样本不足是掉帧，不是目标开始移动
+    }
+  } else if (was_static) {
+    measured_still = true;
+  }
+  if (measured_still) {
+    if (!state.static_active) {
+      state.static_active = true;
+      state.static_since = target_time;
+    }
+  } else {
+    state.static_active = false;
+  }
+  constexpr bool kEnableStaticGuard = true;
+  const bool static_target =
+      kEnableStaticGuard && state.static_active &&
+      secondsBetween(target_time, state.static_since) >= kStaticHoldSec;
+  if (static_target != state.static_reported) {
+    if (sineDebugEnabled()) {
+      std::fprintf(stderr, "STATIC %s!!! v=%.3f disp=%.3f span=%.2f\n",
+                   static_target ? "LOCK" : "UNLOCK", target.velocity.norm(),
+                   still_disp, still_span);
+    }
+    state.static_reported = static_target;
+  }
+  if (static_target) {
+    // 静止期间正弦模型没有意义，立刻作废；下次运动重新积累。
+    state.sine_samples.clear();
+    state.sinusoid_valid = false;
+    state.has_sine_pending_jump = false;
   }
   // 正弦模型有效时进入爆发期（倾泻 + 正弦预测）。
   const bool sine_active = state.sinusoid_valid && !target.spin_valid;
@@ -1083,6 +1135,17 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
     }
     motion_acceleration.setZero();
   }
+  // 静止目标：禁止任何外推，锚点用最新量测，速度/加速度归零。
+  // 这样 t_predict 里只剩弹道飞行时间（打当前坐标），EKF 的假速度不再被放大。
+  if (static_target && !state.motion_samples.empty()) {
+    motion_position = target.has_measured_position
+                          ? target.measured_position
+                          : state.motion_samples.back().position;
+    motion_velocity.setZero();
+    motion_acceleration.setZero();
+  }
+  // 地面靶没有竖直速度；EKF 的 vz 噪声不进入预测。
+  motion_velocity.z() = 0.0;
   // 运动平稳性：二次拟合可信、速度足够大（不在折返点附近）、加速度小（中段匀速）。
   // 满足时说明目标在"平直段"，预测误差小，可以把开火门控放宽、射频打满；
   // 折返/急停时加速度大或速度过零，退回严格门限，只打有把握的弹。
@@ -1171,6 +1234,17 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
     return best_pos;
   };
 
+  // 出膛点：来自 /tf 的 gimbal_link->muzzle（lesson04 已按当前云台姿态旋到世界系）。
+  // 拿不到 TF 时退回云台原点，不再写死高度补偿。
+  const Eigen::Vector3d launch_point =
+      target.has_muzzle_offset ? target.muzzle_offset : Eigen::Vector3d::Zero();
+  tel.has_launch_point = target.has_muzzle_offset;
+  tel.launch_point = launch_point;
+  // 目标相对枪口的矢量：弹道解算的水平距离/高度差必须从真实枪口起算。
+  const auto relativeToMuzzle = [&](const Eigen::Vector3d& p) {
+    return p - launch_point;
+  };
+
   for (iterations = 1; iterations <= kFixpointMaxIterations; ++iterations) {
     if (sine_active) {
       const Eigen::Vector3d sine_point = sinusoidAimPoint(flight_time);
@@ -1191,17 +1265,17 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
       aim_point = motion_position + motion_velocity * tau +
                   0.5 * motion_acceleration * tau * tau;
     }
-    const double horizontal = std::hypot(aim_point.x(), aim_point.y());
+    const Eigen::Vector3d relaunch = relativeToMuzzle(aim_point);
+    const double horizontal = std::hypot(relaunch.x(), relaunch.y());
     // 注意：世界系原点在云台，但"前方"不一定是 +x 轴（仿真里 IMU 稳定系的前方是 -y）。
     // 这里只检查水平距离和数值有效性；目标是否在相机前方已由 PnP 的 tvec.z>0 保证，
     // 不能再按 x 轴符号判断，否则会把横向扫描的一半当成"身后"。
     if (!(horizontal >= kMinForwardM) || !std::isfinite(horizontal) ||
-        !std::isfinite(aim_point.z())) {
+        !std::isfinite(relaunch.z())) {
       solvable = false;
       break;
     }
-    solution = solveBallistic(v0, horizontal, aim_point.z() - kLaunchHeightOffsetM,
-                              state.ballistics);
+    solution = solveBallistic(v0, horizontal, relaunch.z(), state.ballistics);
     if (!solution.solvable) {
       solvable = false;
       break;
@@ -1232,10 +1306,10 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
       aim_point = motion_position + motion_velocity * tau +
                   0.5 * motion_acceleration * tau * tau;
     }
-    const double horizontal = std::hypot(aim_point.x(), aim_point.y());
+    const Eigen::Vector3d relaunch = relativeToMuzzle(aim_point);
+    const double horizontal = std::hypot(relaunch.x(), relaunch.y());
     const BallisticSolution final_solution =
-        solveBallistic(v0, horizontal, aim_point.z() - kLaunchHeightOffsetM,
-                       state.ballistics);
+        solveBallistic(v0, horizontal, relaunch.z(), state.ballistics);
     if (!final_solution.solvable) {
       solvable = false;
     } else {
@@ -1261,7 +1335,10 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
   }
 
   // ---- 5. 世界系绝对角 ----
-  const double desired_yaw = std::atan2(aim_point.y(), aim_point.x());
+  // 偏航角也要按"枪口 -> 命中点"算：枪口相对云台原点有横向偏移，远距离时
+  // 直接用云台原点方向的 atan2 会带来米级以外的系统性偏置。
+  const Eigen::Vector3d final_relaunch = relativeToMuzzle(aim_point);
+  const double desired_yaw = std::atan2(final_relaunch.y(), final_relaunch.x());
   const double desired_pitch =
       std::clamp(solution.pitch, kMinElevationRad, kMaxElevationRad);
   tel.yaw_deg = desired_yaw * 180.0 / kPi;
@@ -1287,9 +1364,14 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
   // DPS 倾泻模式（考核只计命中伤害）：正弦模型有效时不再用对准门控。
   const bool spray = !target.centered && sine_active;
   // 冷启动 2.5°；平稳段 1.1°；其余 0.35°；正弦爆发期由 spray 接管。
+  // 这些角度是在训练场 3 m 距离上调的。考核距离未知，按 dist/3 线性缩放：
+  // 远处预测/测距误差更大，放宽；近处收紧。限幅 [0.5, 2] 防止极端距离下
+  // 门限离谱（0.5 倍约 0.18°，2 倍约 2.2°）。
+  const double gate_scale = std::clamp(solution.distance / 3.0, 0.5, 2.0);
   const double align_tolerance =
-      cold_start ? (2.5 * kPi / 180.0)
-                 : (smooth_motion ? kFireAlignRelaxedRad : kFireAlignRad);
+      (cold_start ? (2.5 * kPi / 180.0)
+                  : (smooth_motion ? kFireAlignRelaxedRad : kFireAlignRad)) *
+      gate_scale;
   if (inputs.gimbal.valid) {
     yaw_error = wrapPi(desired_yaw - inputs.gimbal.yaw);
     pitch_error = desired_pitch - inputs.gimbal.pitch;

@@ -705,7 +705,10 @@ bool buildObservation(const Armor& armor, const CameraCalibration& calibration,
       hypothesis.pnp = pnp;
       const Eigen::Vector3d tvec_camera(pnp.tvec[0], pnp.tvec[1], pnp.tvec[2]);
       hypothesis.tvec_camera = tvec_camera;
-      const Eigen::Vector3d position_world = world_from_gimbal * extrinsic.cameraToGimbal(tvec_camera);
+      // 必须带上相机相对云台原点的安装位移：相机不在云台原点（/tf 实测约
+      // 0.2 m），少了 camera_world 会让目标位置整体偏移，而且与真值/枪口
+      // 不在同一原点。
+      const Eigen::Vector3d position_world = camera_world + world_from_camera * tvec_camera;
       const Eigen::Vector3d p_gimbal = extrinsic.cameraToGimbal(tvec_camera);
       const bool finite_ok =
           tvec_camera.allFinite() && position_world.allFinite() && pnp.rvec[0] == pnp.rvec[0] &&
@@ -1259,8 +1262,17 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
   const CameraExtrinsic extrinsic = CameraExtrinsic::fromCalibration(calibration);
   const Eigen::Matrix3d world_from_gimbal = imu_q.toRotationMatrix();
   const Eigen::Matrix3d world_from_camera = world_from_gimbal * extrinsic.R;
-  // 相机光心在世界系的位置（云台原点是世界原点）
-  const Eigen::Vector3d camera_world = world_from_gimbal * extrinsic.t;
+  // 相机光心/枪口在云台系（imu_q 的原始云台系）中的安装矢量。数值来自
+  // vehicle.glb 的 CAM_DIRECTION / SHOT_DIRECTION 节点，按 glTF->ROS 轴转换
+  // （ros=(-z,-x,y)）。这是机器人几何参数（和板尺寸同一性质），不是按距离
+  // 标定的补偿；每帧随云台姿态旋转到世界系，距离/俯仰变化都自动成立。
+  // 不能用 /tf 的 gimbal_link->muzzle 平移：它被多乘了一次装配旋转，实测比
+  // 真实出膛点高 19.5 mm、靠后 53 mm。
+  const Eigen::Vector3d kCameraMount(0.060025, 0.002017, 0.196342);
+  const Eigen::Vector3d kMuzzleMount(0.010704, 0.001830, 0.110288);
+  const Eigen::Vector3d camera_world = world_from_gimbal * kCameraMount;
+  const Eigen::Vector3d muzzle_world = world_from_gimbal * kMuzzleMount;
+  constexpr bool has_muzzle_mount = true;
 
   // ---------------- 0. 时间步长 ----------------
   double dt = 0.0;
@@ -2103,11 +2115,10 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
           std::array<double, 4> angles{0.0, 0.0, 0.0, 0.0};
           int angle_count = 0;
           const Eigen::Vector3d center_world =
-              world_from_gimbal * extrinsic.cameraToGimbal(center);
+              camera_world + world_from_camera * center;
           for (const Eigen::Vector3d& p : truth.armor_centers_camera) {
             if ((p - seed).norm() < 0.6 && angle_count < 4) {
-              const Eigen::Vector3d p_world =
-                  world_from_gimbal * extrinsic.cameraToGimbal(p);
+              const Eigen::Vector3d p_world = camera_world + world_from_camera * p;
               const Eigen::Vector3d radial = p_world - center_world;
               angles[static_cast<std::size_t>(angle_count++)] =
                   rad2deg(std::atan2(radial.y(), radial.x()));
@@ -2206,8 +2217,11 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
   }
 
   // ---------------- 8. 投影与画框基准备份 ----------------
+  // 世界系 -> 相机系。注意 p_world 是**相对云台原点**的量，而相机光心不在原点
+  // （模型安装矢量约 0.2 m）；少了 (p_world - camera_world) 这一步，EKF/PRED 框
+  // 会整体上移约 0.2 m（约 90 px），但绿色 YOLO 框和实际弹着点不受影响。
   const auto toCamera = [&](const Eigen::Vector3d& p_world) {
-    return extrinsic.gimbalToCamera(imu_q.inverse() * p_world);
+    return extrinsic.gimbalToCamera(imu_q.inverse() * (p_world - camera_world));
   };
   const auto projectPointPx = [&calibration](const Eigen::Vector3d& t_camera) {
     const cv::Vec3d rvec0(0.0, 0.0, 0.0);
@@ -2232,6 +2246,7 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
     detection_center *= 0.25f;
   }
 
+
   // 侧面视角判定：板外法线与相机视线夹角 >45° 视为接近侧面。
   // 该状态下 EKF 的 3D 中心与检测框（可见面积 2D 中心）会明显错位，
   // 画框基准改用本帧绿框中心（仅可视化，不改任何滤波数值）。
@@ -2253,6 +2268,7 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
     ekf_center_px = projectPointPx(toCamera(box_view.position_world));
     has_ekf_center_px = std::isfinite(ekf_center_px.x) && std::isfinite(ekf_center_px.y);
   }
+
   // 旋转模式下只有"画框的板 == 本帧观测到的板"时才能做像素对齐，
   // 否则绿框对应的是另一块板，平移没有意义。
   const bool same_plate_as_detection =
@@ -2446,6 +2462,9 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
   Target target;
   // TEMP_LOST 时位置由模型外推；第五讲可以继续跟随，但会限制盲射时间。
   target.predicted = state.phase == TrackPhase::kTempLost;
+  // 枪口世界坐标交给第五讲做弹道解算（随当前云台姿态旋转，不是固定补偿）。
+  target.has_muzzle_offset = has_muzzle_mount;
+  target.muzzle_offset = muzzle_world;
   if (state.model == TrackModel::kSpin) {
     // 把整车状态一并交给第五讲：命中时刻的板位置/朝向需要 theta+omega*dt，
     // 只给单板位置和切线速度会让圆弧被直线外推（约 4 cm 量级误差）。
