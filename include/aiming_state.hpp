@@ -207,6 +207,12 @@ struct AimState {
   double sinusoid_cos = 0.0;
   double sinusoid_omega = 0.0;
   double sinusoid_rms = 1.0;  // 当前拟合残差（m）
+  // 上一段有效正弦模型的周期先验：正弦历史被换板/重捕清空后，目标的往复
+  // 周期不会变，用旧频率只重建相位/幅值，恢复时间从 ~1 个周期降到 ~0.35 个。
+  bool has_sinusoid_prior = false;
+  double sinusoid_prior_omega = 0.0;
+  Eigen::Vector3d sinusoid_prior_axis = Eigen::Vector3d::UnitX();
+  TimePoint sinusoid_prior_time{};
   // 正弦模型首次生效的时刻：用于 CV->正弦 0.4 s 预测混合，消除切换跳变。
   bool has_sinusoid_since = false;
   TimePoint sinusoid_valid_since{};

@@ -220,6 +220,10 @@ constexpr double kFireAlignRelaxedRad = 1.10 * kPi / 180.0;
 // 也照样开火（实测 1.8% 的弹在对准时偏差 >1.1°，最大 2.1°），直接变成脱靶。
 // 保留一个宽松门限：正常正弦跟踪时 |err|<0.3°，射频不受影响；只挡掉瞬态。
 constexpr double kFireAlignSprayRad = 0.80 * kPi / 180.0;
+// 折返点（|vx|<0.2 m/s）收紧 spray 门限：此时目标速度方向即将反转，云台
+// 跟随的瞬态误差最容易被放大成脱靶。只挡 0.5~0.8° 的瞬态弹，射频影响很小。
+constexpr double kFireAlignSpraySlowRad = 0.50 * kPi / 180.0;
+constexpr double kSlowTurnVxMps = 0.20;
 constexpr double kSmoothMinSpeedMps = 0.25;
 constexpr double kSmoothMaxAccelMps2 = 0.35;
 // 平稳段允许最多少帧外推后开火（TEMP_LOST 的单帧外推仍可用）。
@@ -227,7 +231,7 @@ constexpr int kSmoothPredictedStreak = 1;
 constexpr double kCoastMaxSec = 0.45;                 // 丢靶后最多继续外推多久
 // 正弦轨迹已锁定时的丢靶外推上限。轨迹是周期已知的往复运动，预测不依赖
 // 当前量测的时效；检测断档 1 s 内继续按模型射击，比停火更划算。
-constexpr double kSineCoastMaxSec = 1.0;
+constexpr double kSineCoastMaxSec = 1.5;
 constexpr double kShootMaxTargetAgeSec = 0.35;        // 超过这个年龄不盲射
 // 注：这是"图像年龄"，已经由上面的外推补偿；阈值只用于防止拿几帧前的旧状态乱打。
 constexpr double kReacquireGapSec = 0.20;             // 判定"重新捕获"的最短间隔
@@ -240,7 +244,7 @@ constexpr double kFireDelaySec = 0.0;                 // 仿真无电控/摩擦�
 // 取结果）的标定补偿。竖直偏置修正后重新扫描 0/10/15/25/35/50 ms（15 s、
 // 1 m/s、每档 3~7 次，后段做了 0/15 ms 交替对比）：15 ms 的命中率和 DPS
 // 都最好（0 ms 均值 78.9%/69.1，15 ms 81.6%/75.2，35 ms 起明显变差）。
-constexpr double kExtraLeadLatencySec = 0.035;
+constexpr double kExtraLeadLatencySec = 0.015;
 // 速度相关的动态时间补偿：预测时刻 = now + 飞行 + 标定延迟 + K·vx。
 // 正弦靶中段速度最大、两端最小，固定延迟会留下方向/相位相关的残差。
 // K 的单位是 s/(m/s)：K=0.004 即 1 m/s 时再多提前 4 ms（15 ms 下 0/0.004
@@ -281,7 +285,6 @@ constexpr double kMotionAccelDamping = 0.5;
 // 当往复正弦模型有效（残差足够小）时，跳过对准/新鲜度门控，只要还瞄着目标
 // 就持续发 FIRE。停火并不会把省下的射频留给以后，只会丢掉当前这一发。
 constexpr double kMotionMaxAccelMps2 = 1.5;
-constexpr double kMotionMaxVelocityErrorMps = 0.45;
 // 小于这个速度按静止处理：静止靶的 EKF 速度本身有几厘米/秒的噪声，
 // 外推 0.3 s 会变成好几厘米的横向偏差。
 constexpr double kVelocityDeadbandMps = 0.20;
@@ -299,8 +302,9 @@ constexpr double kStaticHoldSec = 0.50;
 constexpr std::size_t kSineMaxSamples = 220;
 constexpr double kSineWindowSec = 8.0;
 constexpr std::size_t kSineMinSamples = 10;
-// 2.5 s 约 0.6 个往复周期：再短，频率/相位在短窗上互相补偿，可能拟合出
-// 一条残差很小、但外推方向错误的慢正弦；实测 15 s 考核窗口下 2.5 s 最稳。
+// 最短样本跨度。注意真正决定"能不能用"的是下面的频率可辨识性门限
+// （无周期先验时窗口需覆盖 ≥0.65 个周期）：1.8 s 只是样本数的下限，
+// 更短的窗口拟合出的模型残差很小但外推可达半米，不能用。
 constexpr double kSineMinSpanSec = 1.8;
 constexpr double kSineMinAmpM = 0.06;
 constexpr double kSineMaxResidualM = 0.035;
@@ -311,11 +315,16 @@ constexpr double kSineMaxVelocityRmsMps = 0.40;
 
 // 正弦历史允许的最大观测间隔。超过该间隔才认为"换了一段轨迹"。
 // 轨迹是同一个往复运动时，中间丢几帧不影响模型；设得太小会在检测断档后
-// 反复清空历史，重新积累 2.5 s 才恢复。真正的换靶由位置跳变和
-// "静止→运动"检测负责。
+// 反复清空历史，重新积累近一个周期才恢复。真正的换靶由位置跳变和
+// "静止→运动"检测负责。清空后若旧周期还在（2.5 s 内），会用周期先验
+// 只重建相位，恢复时间降到 ~0.35 个周期。
 constexpr double kSineMaxGapSec = 2.0;
+// 重捕后位置与当前正弦模型预测的最大允许偏差。小于它认为还是同一段往复
+// 运动（检测断档/重捕），保留历史；大于它才认为换了目标/板，清空重学。
+constexpr double kSineReacquireConsistentM = 0.18;
 
 void updateSinusoidModel(AimState& state);
+Eigen::Vector3d predictSinusoid(const AimState& state, double dt);
 
 // 用最近 0.6 s 的直接观测拟合 p(τ) = p0 + v·τ + ½a·τ²。
 // 只做匀速外推时，横向靶在换向附近会少算几厘米提前量；二次项补上这一块。
@@ -333,22 +342,26 @@ void updateMotionModel(AimState& state, const Target& target, TimePoint target_t
   }
 
   state.motion_fit_trusted = false;  // 本帧重新拟合，成功后再置 true
+  // 短时运动模型优先用第四讲的"无滞后板心量测"：EKF 在折返点会因常速度模型
+  // 过冲（实测换向端瞄准点超前 50~95 mm），而正弦模型还没来得及接管。
+  const Eigen::Vector3d direct_position =
+      target.has_measured_position ? target.measured_position : target.position;
   auto& samples = state.motion_samples;
   if (!samples.empty()) {
     const double dt = secondsBetween(target_time, samples.back().time);
-    const double jump = (target.position - samples.back().position).norm();
+    const double jump = (direct_position - samples.back().position).norm();
     if (dt <= 0.0) {
-      samples.back() = AimState::MotionSample{target_time, target.position};
+      samples.back() = AimState::MotionSample{target_time, direct_position};
     } else if (dt > 0.30 ||
                jump > kMotionResetSpeedMps * dt + kMotionResetMarginM) {
       // 换板/换目标造成的位置跳变：旧历史不再代表同一个运动体。
       samples.clear();
-      samples.push_back(AimState::MotionSample{target_time, target.position});
+      samples.push_back(AimState::MotionSample{target_time, direct_position});
     } else {
-      samples.push_back(AimState::MotionSample{target_time, target.position});
+      samples.push_back(AimState::MotionSample{target_time, direct_position});
     }
   } else {
-    samples.push_back(AimState::MotionSample{target_time, target.position});
+    samples.push_back(AimState::MotionSample{target_time, direct_position});
   }
   while (samples.size() > kMotionMaxSamples) samples.pop_front();
   while (!samples.empty() &&
@@ -429,13 +442,35 @@ void updateMotionModel(AimState& state, const Target& target, TimePoint target_t
           secondsBetween(target_time, state.sine_pending_jump_time) < kSineJumpConfirmSec &&
           (sine_position - state.sine_pending_jump_position).norm() < kSineJumpConfirmM;
       if (confirmed) {
-        if (sineDebugEnabled()) {
-          std::fprintf(stderr,
-                       "SINE RESET!!! reason=jump_confirmed dt=%.3f jump=%.3f v=%.3f n=%zu\n",
-                       sine_dt, sine_jump, target.velocity.norm(), state.sine_samples.size());
+        // 重捕确认后，先看新位置是否仍落在已收敛正弦模型的预测上。
+        // 若是，说明目标没有换（只是检测断档/重捕），继续用模型；否则才清空。
+        // 这样一次 PnP 离群造成的 TEMP_LOST→LOST→重捕不会再摧毁 8 s 的历史。
+        bool model_consistent = false;
+        double model_error = 0.0;
+        if (state.sinusoid_valid) {
+          const Eigen::Vector3d predicted =
+              predictSinusoid(state, secondsBetween(target_time, state.sinusoid_ref));
+          model_error = (sine_position - predicted).norm();
+          model_consistent = model_error < kSineReacquireConsistentM;
         }
-        state.sine_samples.clear();
-        state.has_sine_pending_jump = false;
+        if (model_consistent) {
+          state.has_sine_pending_jump = false;
+          if (sineDebugEnabled()) {
+            std::fprintf(stderr,
+                         "SINE KEEP!!! reason=reacquire_consistent dt=%.3f jump=%.3f "
+                         "model_err=%.3fm n=%zu\n",
+                         sine_dt, sine_jump, model_error, state.sine_samples.size());
+          }
+        } else {
+          if (sineDebugEnabled()) {
+            std::fprintf(stderr,
+                         "SINE RESET!!! reason=jump_confirmed dt=%.3f jump=%.3f "
+                         "model_err=%.3fm n=%zu\n",
+                         sine_dt, sine_jump, model_error, state.sine_samples.size());
+          }
+          state.sine_samples.clear();
+          state.has_sine_pending_jump = false;
+        }
       } else {
         state.has_sine_pending_jump = true;
         state.sine_pending_jump_position = sine_position;
@@ -476,7 +511,7 @@ void updateMotionModel(AimState& state, const Target& target, TimePoint target_t
   // 先用第四讲的速度作为兜底；拟合成功再替换。
   state.has_motion = true;
   state.motion_time = target_time;
-  state.motion_position = target.position;
+  state.motion_position = direct_position;
   state.motion_velocity = target.velocity;
   state.motion_acceleration.setZero();
 
@@ -513,8 +548,11 @@ void updateMotionModel(AimState& state, const Target& target, TimePoint target_t
     squared_error += (prediction - sample.position).squaredNorm();
   }
   const double rms = std::sqrt(squared_error / static_cast<double>(samples.size()));
-  if (rms > kMotionMaxResidualM ||
-      (velocity - target.velocity).norm() > kMotionMaxVelocityErrorMps) {
+  // 只根据"量测位置拟合本身"判可信度。旧的"拟合速度必须接近 EKF 速度"校验
+  // 在 PnP 离群把 EKF 速度带到 2 m/s 以上时，会把正确的拟合丢掉、反而采用
+  // 坏 EKF 速度，正弦模型一失效云台就跟着抖。这里改用物理速度上限兜底。
+  if (rms > kMotionMaxResidualM || !velocity.allFinite() ||
+      velocity.norm() > 3.0) {
     return;  // 拟合不可信，保留第四讲的速度
   }
 
@@ -542,7 +580,20 @@ void updateSinusoidModel(AimState& state) {
   const auto& samples = state.sine_samples;
   if (samples.size() < kSineMinSamples) return;
   const double span = secondsBetween(samples.back().time, samples.front().time);
-  if (!(span >= kSineMinSpanSec)) return;
+  // 上一段模型刚失效（换板/重捕清空历史）时，沿用旧周期作为先验：
+  // 往复目标的周期不会因为换一块板而改变，只需重建相位/幅值。
+  const double prior_period =
+      (state.has_sinusoid_prior && state.sinusoid_prior_omega > 0.2)
+          ? 2.0 * kPi / state.sinusoid_prior_omega
+          : 0.0;
+  // 先验只用于"短窗重建"阶段（span < 0.9 个周期）。模型一旦按先验生效，
+  // 后续帧继续走先验，直到窗口足够长再切回全频段搜索；否则每一帧都会在
+  // "先验有效 / 全搜索无效"之间来回跳，正弦模型闪烁。
+  const bool prior_recent =
+      state.has_sinusoid_prior && prior_period > 0.0 &&
+      secondsBetween(samples.back().time, state.sinusoid_prior_time) < 2.5 &&
+      span >= 0.35 * prior_period && span < 0.90 * prior_period;
+  if (!(span >= kSineMinSpanSec) && !prior_recent) return;
 
   Eigen::Vector3d mean = Eigen::Vector3d::Zero();
   for (const auto& sample : samples) mean += sample.position;
@@ -577,12 +628,17 @@ void updateSinusoidModel(AimState& state) {
   const Eigen::Vector3d axis(axis2.x(), axis2.y(), 0.0);
   const double mean_along = mean.dot(axis);
   const TimePoint ref = samples.front().time;
+  // 先验只在运动轴基本不变时使用；轴方向变了说明可能换了目标/运动模式。
+  const bool prior_ok =
+      prior_recent && std::abs(axis.dot(state.sinusoid_prior_axis)) > 0.90;
 
   double best_omega = 0.0;
   double best_rms = std::numeric_limits<double>::max();
   double best_sin = 0.0;
   double best_cos = 0.0;
-  const auto fit_at = [&](double omega, double& coef_sin, double& coef_cos, double& rms) {
+  double best_const = 0.0;
+  const auto fit_at = [&](double omega, double& coef_sin, double& coef_cos,
+                          double& coef_const, double& rms) {
     Eigen::Matrix3d normal = Eigen::Matrix3d::Zero();
     Eigen::Vector3d rhs = Eigen::Vector3d::Zero();
     for (const auto& sample : samples) {
@@ -607,20 +663,28 @@ void updateSinusoidModel(AimState& state) {
     }
     coef_sin = coef(0);
     coef_cos = coef(1);
+    coef_const = coef(2);
     rms = std::sqrt(sq / n);
   };
 
-  for (int i = 0; i <= 60; ++i) {
-    const double omega = 0.3 + (4.0 - 0.3) * static_cast<double>(i) / 60.0;
+  // 有周期先验时只在小范围内搜频率，避免短窗上拟合出另一条"看起来也对"的正弦。
+  const double omega_lo = prior_ok ? 0.96 * state.sinusoid_prior_omega : 0.3;
+  const double omega_hi = prior_ok ? 1.04 * state.sinusoid_prior_omega : 4.0;
+  constexpr int kCoarseSteps = 60;
+  for (int i = 0; i <= kCoarseSteps; ++i) {
+    const double omega =
+        omega_lo + (omega_hi - omega_lo) * static_cast<double>(i) / kCoarseSteps;
     double a = 0.0;
     double b = 0.0;
+    double c = 0.0;
     double rms = 0.0;
-    fit_at(omega, a, b, rms);
+    fit_at(omega, a, b, c, rms);
     if (rms < best_rms) {
       best_rms = rms;
       best_omega = omega;
       best_sin = a;
       best_cos = b;
+      best_const = c;
     }
   }
   double step = 0.06;
@@ -631,13 +695,15 @@ void updateSinusoidModel(AimState& state) {
       if (omega < 0.2) continue;
       double a = 0.0;
       double b = 0.0;
+      double c = 0.0;
       double rms = 0.0;
-      fit_at(omega, a, b, rms);
+      fit_at(omega, a, b, c, rms);
       if (rms < best_rms) {
         best_rms = rms;
         best_omega = omega;
         best_sin = a;
         best_cos = b;
+        best_const = c;
       }
     }
     step /= 4.0;
@@ -653,16 +719,19 @@ void updateSinusoidModel(AimState& state) {
   for (const auto& sample : samples) {
     observed_peak_speed = std::max(observed_peak_speed, sample.velocity.norm());
   }
-  // 速度校验只用于"短窗口刚接管"的阶段。窗口覆盖大半个周期后，位置拟合
-  // 本身已经足够定频；此时 EKF 速度在折返点的滞后/噪声反而会把正确模型
-  // 误判掉。
-  if (span < 4.0) {
+  // 峰速校验只用于"短窗口刚接管且没有周期先验"的阶段。窗口覆盖大半个周期后，
+  // 位置拟合本身已经足够定频；此时 EKF 速度在折返点的滞后/噪声反而会把正确
+  // 模型误判掉。有周期先验时频率已被约束，短窗靠近折返点也会让观测峰速偏小，
+  // 不再用峰速否定它。
+  if (span < 4.0 && !prior_ok) {
     const double model_peak_speed = amplitude * best_omega;
     if (observed_peak_speed > 0.20 &&
         (model_peak_speed < 0.60 * observed_peak_speed ||
          model_peak_speed > 1.60 * observed_peak_speed + 0.20)) {
       return;
     }
+  }
+  if (span < 4.0) {
     // 峰速一致还不够：短窗上一条"频率偏快"的假正弦可能有相同的 A·ω，
     // 但它的速度相位与实测对不上。逐样本比较模型速度与实测速度的 RMS。
     double velocity_sq = 0.0;
@@ -681,9 +750,31 @@ void updateSinusoidModel(AimState& state) {
     }
   }
 
+  // 频率可辨识性：窗口不足 ~0.9 个周期时，(A, 相位, 常数项) 之间存在近简并，
+  // 可以拟合出残差很小、但外推半米开外的假正弦（实测 1.8~3 s 窗口 c 可达
+  // ±0.28 m）。这类模型比"暂时没有正弦"危害大得多，直接判无效，
+  // 让第五讲退回短时二次模型，等窗口覆盖一个完整周期后再接管。
+  const double estimated_period = 2.0 * kPi / best_omega;
+  if (prior_ok) {
+    if (!(span >= 0.35 * estimated_period)) return;
+  } else if (!(span >= 0.65 * estimated_period)) {
+    return;
+  }
+
   state.sinusoid_valid = true;
   state.sinusoid_ref = ref;
-  state.sinusoid_center = mean;
+  state.has_sinusoid_prior = true;
+  // 只用"全频段搜索"的结果更新周期先验。若用先验拟合的结果反过来更新先验，
+  // 频率会沿搜索边界逐次漂移（实测可从 1.57 一路爬到 1.71 rad/s）。
+  if (!prior_ok) {
+    state.sinusoid_prior_omega = best_omega;
+    state.sinusoid_prior_axis = axis;
+  }
+  state.sinusoid_prior_time = samples.back().time;
+  // 用拟合常数项 c 修正中心：模型为 mean_along + c + a·sin + b·cos。
+  // 只用样本均值时会丢掉 c，而窗口覆盖非整数周期/采样不匀时 c 不为零，
+  // 表现为整段瞄准的横向常值偏移（逐发实测可达 30~60 mm）。
+  state.sinusoid_center = mean + axis * best_const;
   state.sinusoid_axis = axis;
   state.sinusoid_sin = best_sin;
   state.sinusoid_cos = best_cos;
@@ -696,6 +787,25 @@ void updateSinusoidModel(AimState& state) {
     state.sinusoid_valid_since = samples.back().time;
     // 残差小 -> 更快进入纯正弦；残差接近门限 -> 混合更久，防跳变。
     state.sinusoid_blend_sec = 0.40;
+  }
+  if (sineDebugEnabled()) {
+    // 低频（1 Hz）模型自检：中心/频率/幅值是否随窗口滑动漂移。
+    static TimePoint last_model_log{};
+    if (last_model_log == TimePoint{} ||
+        secondsBetween(samples.back().time, last_model_log) >= 1.0) {
+      const double t_new = secondsBetween(samples.back().time, ref);
+      std::fprintf(stderr,
+                   "SINE MODEL t=%.3f span=%.2f n=%zu w=%.4f amp=%.3f rms=%.1fmm "
+                   "c=%.1fmm center=(%.3f %.3f %.3f) axis=(%.2f %.2f) ab=(%.3f %.3f) "
+                   "t_new=%.2f\n",
+                   std::chrono::duration<double>(samples.back().time.time_since_epoch())
+                       .count(),
+                   span, samples.size(), best_omega, amplitude, best_rms * 1000.0,
+                   best_const * 1000.0, state.sinusoid_center.x(),
+                   state.sinusoid_center.y(), state.sinusoid_center.z(), axis.x(),
+                   axis.y(), best_sin, best_cos, t_new);
+      last_model_log = samples.back().time;
+    }
   }
 }
 
@@ -1147,10 +1257,34 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
       if (dt > 0.005 && dt < 0.3) initial = (last.position - prev.position) / dt;
       motion_velocity =
           initial.norm() > 0.15 ? initial : target.velocity;  // 静止靶的差分噪声不要当速度
-    } else {
-      motion_velocity = state.motion_fit_trusted ? motion_velocity : target.velocity;
+    } else if (!state.motion_fit_trusted) {
+      // 二次拟合不可信时，用最近 ~0.2 s 的量测位置差分会比直接用 EKF 速度稳：
+      // EKF 被 PnP 离群带偏时会给出 2 m/s 以上的假速度，这是正弦模型暂时
+      // 失效时云台"抖一下"的主要来源。
+      const auto& last = state.motion_samples.back();
+      const AimState::MotionSample* reference = nullptr;
+      double best_gap = 1e9;
+      for (const auto& sample : state.motion_samples) {
+        const double dt = secondsBetween(last.time, sample.time);
+        if (dt > 0.08 && std::abs(dt - 0.20) < best_gap) {
+          best_gap = std::abs(dt - 0.20);
+          reference = &sample;
+        }
+      }
+      bool used_difference = false;
+      if (reference != nullptr) {
+        const double dt = secondsBetween(last.time, reference->time);
+        const Eigen::Vector3d difference = (last.position - reference->position) / dt;
+        if (difference.allFinite() && difference.norm() <= 3.0) {
+          motion_velocity = difference;
+          used_difference = true;
+        }
+      }
+      if (!used_difference) motion_velocity = target.velocity;
     }
-    motion_acceleration.setZero();
+    // 不再无条件清零加速度：二次拟合可信时用它补上换向端的减速/反向，
+    // 否则 CV 外推会在折返点系统性过冲（实测开局 50~95 mm）。
+    // 拟合不可信时 updateMotionModel 已经把加速度置零，这里无需再动。
   }
   // 静止目标：禁止任何外推，锚点用最新量测，速度/加速度归零。
   // 这样 t_predict 里只剩弹道飞行时间（打当前坐标），EKF 的假速度不再被放大。
@@ -1403,6 +1537,17 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
   bool aligned = inputs.assume_aligned;
   // DPS 倾泻模式（考核只计命中伤害）：正弦模型有效时不再用对准门控。
   const bool spray = !target.centered && sine_active;
+  // 折返点判定用正弦模型在当前时刻的横向速度（比 EKF/短时模型更贴谱）。
+  double gate_vx = motion_velocity.x();
+  if (sine_active) {
+    const double w = state.sinusoid_omega;
+    const double t = secondsBetween(now, state.sinusoid_ref);
+    gate_vx = state.sinusoid_axis.x() *
+              (w * (state.sinusoid_sin * std::cos(w * t) -
+                    state.sinusoid_cos * std::sin(w * t)));
+  }
+  const bool slow_turn = std::abs(gate_vx) < kSlowTurnVxMps;
+  const double spray_gate = slow_turn ? kFireAlignSpraySlowRad : kFireAlignSprayRad;
   // 冷启动 2.5°；平稳段 1.1°；其余 0.35°；正弦爆发期由 spray 接管。
   // 这些角度是在训练场 3 m 距离上调的。考核距离未知，按 dist/3 线性缩放：
   // 远处预测/测距误差更大，放宽；近处收紧。限幅 [0.5, 2] 防止极端距离下
@@ -1421,7 +1566,7 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
     // 命中率从 94% 掉到 80%，DPS 反而下降。因此保留"当前反馈对准"判断；
     // 角速度仍保留在状态里供调试/后续前馈使用。
     const double tolerant =
-        spray ? std::max(align_tolerance, kFireAlignSprayRad * gate_scale * recovery_scale)
+        spray ? std::max(align_tolerance, spray_gate * gate_scale * recovery_scale)
               : align_tolerance;
     aligned = std::abs(yaw_error) <= tolerant && std::abs(pitch_error) <= tolerant;
     tel.gimbal_yaw_deg = inputs.gimbal.yaw * 180.0 / kPi;

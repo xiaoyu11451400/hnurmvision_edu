@@ -68,7 +68,7 @@ inline ArmorSize armorSizeOf(bool large) {
 // 使用"滑窗命中计数"而不是"必须连续命中"，是因为仿真检测模型会隔帧丢检。
 constexpr int kLockHitFrames = 3;
 constexpr int kLockWindowFrames = 6;
-constexpr double kTempLostGraceSec = 0.5;  // TEMP_LOST 宽限时间
+constexpr double kTempLostGraceSec = 0.8;  // TEMP_LOST 宽限时间（正弦模型可安全外推更久）
 // 连续漏检多少帧才真正进入 TEMP_LOST。YOLO 隔帧丢框/PnP 单帧野值很常见，
 // 3 帧（约 100 ms）内继续按模型外推，仍算 TRACKING。
 constexpr int kTempLostAfterFrames = 3;
@@ -109,6 +109,12 @@ constexpr double kProcessAccelVar = 4.0;     // 平移机动加速度方差 (m/s
 constexpr double kMeasurementSigmaM = 0.02;  // 最小量测标准差，m
 constexpr double kGateChi2 = 13.8;           // 3 自由度卡方分布 99.9% 分位
 constexpr double kMaxDtSec = 0.5;            // 超过该帧间隔就重置滤波器
+// TEMP_LOST 无测量外推保护：平移靶约 1 m/s，0.8 s 宽限内正常位移 <0.8 m。
+// PnP 离群会把 EKF 速度带到 2+ m/s 再外推到 4.7 m，云台跟着坏状态乱飘；
+// 超过包络立即重置，让 lesson05 用正弦模型/短时模型接管。
+constexpr double kCoastGuardAgeSec = 0.25;
+constexpr double kCoastMaxDriftM = 1.2;
+constexpr double kCoastMaxVelocityMps = 2.5;
 
 // ---------------- 旋转靶 EKF（整车形态） ----------------
 // 状态：[车体中心 c(3), 平移速度 v(3), 半径 r, 车体角 theta, 角速度 omega]
@@ -1381,6 +1387,21 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
       clampSpinVelocity(state.spin);
     } else {
       clampPlateVelocity(state.plate);
+      // 连续 0.25 s 没有量测后，EKF 只剩常速度外推；一旦漂出合理包络就重置。
+      if (state.has_measured_plate) {
+        const double coast_age =
+            std::chrono::duration<double>(timestamp - state.last_seen_time).count();
+        if (coast_age > kCoastGuardAgeSec) {
+          const double drift = (state.plate.position() - state.measured_plate_world).norm();
+          const double speed = state.plate.velocity().norm();
+          if (!(drift <= kCoastMaxDriftM) || !(speed <= kCoastMaxVelocityMps)) {
+            std::fprintf(stderr,
+                         "[lesson04] coast diverged age=%.2fs drift=%.2fm v=%.2f -> resetLock\n",
+                         coast_age, drift, speed);
+            resetLock(state);
+          }
+        }
+      }
     }
   }
 
