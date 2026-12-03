@@ -4,12 +4,17 @@
 #include <opencv2/highgui.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
+#include <pthread.h>
+#include <sched.h>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -166,6 +171,22 @@ int main(int argc, char** argv) {
     bool has_result = false;
     auto next_tick = training::Clock::now();
 
+    // 控制线程稳定性：尝试实时优先级（无 CAP_SYS_NICE 时自动放弃），
+    // CONTROL_JITTER=1 时每秒打印单拍耗时，定位"卡一下"的来源。
+    const bool measure_jitter = std::getenv("CONTROL_JITTER") != nullptr;
+    if (std::getenv("CONTROL_RT") != nullptr) {
+      sched_param sp{};
+      sp.sched_priority = 10;
+      if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0 && measure_jitter) {
+        std::fprintf(stderr, "[control] RT priority unavailable (need CAP_SYS_NICE)\n");
+      }
+    }
+    auto last_tick = training::Clock::now();
+    auto jitter_since = last_tick;
+    double jitter_max_ms = 0.0;
+    int jitter_over10 = 0;
+    int jitter_ticks = 0;
+
     while (!stop.load(std::memory_order_relaxed)) {
       TrackingResult fresh;
       if (results.take_new(seen, fresh)) {
@@ -186,6 +207,21 @@ int main(int argc, char** argv) {
       inputs.gimbal = devices.gimbal_state();
 
       const auto now = training::Clock::now();
+      if (measure_jitter) {
+        const double tick_ms = msBetween(now, last_tick);
+        last_tick = now;
+        jitter_max_ms = std::max(jitter_max_ms, tick_ms);
+        if (tick_ms > 10.0) ++jitter_over10;
+        ++jitter_ticks;
+        if (secondsBetween(now, jitter_since) >= 1.0) {
+          std::fprintf(stderr, "[control] ticks=%d max=%.1fms over10ms=%d\n", jitter_ticks,
+                       jitter_max_ms, jitter_over10);
+          jitter_since = now;
+          jitter_max_ms = 0.0;
+          jitter_over10 = 0;
+          jitter_ticks = 0;
+        }
+      }
       const training::Command command = training::lesson05_aiming(inputs, now, aim);
       devices.write(command);
 

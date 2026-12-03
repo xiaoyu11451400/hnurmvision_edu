@@ -387,6 +387,9 @@ struct TrackingState {
   // 用它排除"碰巧两次大跳变"造成的误进 spin。
   bool has_last_switch_delta = false;
   Eigen::Vector3d last_switch_delta = Eigen::Vector3d::Zero();
+  // 连续未使用量测的帧数。允许 2~3 帧漏检不切 TEMP_LOST：
+  // 视觉偶发丢帧（每场约 100 次）不应该让状态机反复横跳、触发重捕/重置计时。
+  int lost_streak = 0;
 
   // ---- 本帧的板心直接量测（无滞后平滑后的世界坐标）----
   // 每帧开头清空；只有真正用了一帧观测（含初始化/换板）才置位。

@@ -69,6 +69,9 @@ inline ArmorSize armorSizeOf(bool large) {
 constexpr int kLockHitFrames = 3;
 constexpr int kLockWindowFrames = 6;
 constexpr double kTempLostGraceSec = 0.5;  // TEMP_LOST 宽限时间
+// 连续漏检多少帧才真正进入 TEMP_LOST。YOLO 隔帧丢框/PnP 单帧野值很常见，
+// 3 帧（约 100 ms）内继续按模型外推，仍算 TRACKING。
+constexpr int kTempLostAfterFrames = 3;
 // 旋转靶的板会周期性地转到侧面，检测本来就会断续；此时整车模型可以可靠外推，
 // 宽限期放长到 1 s，避免刚建立起的 spin 状态被短暂丢检清掉。
 constexpr double kSpinTempLostGraceSec = 1.0;
@@ -1143,6 +1146,7 @@ void resetLock(TrackingState& state) {
   state.has_last_confirmed_switch = false;
   state.has_last_switch_delta = false;
   state.last_switch_delta.setZero();
+  state.lost_streak = 0;
   state.plate_yaw = 0.0;
   state.omega_obs = 0.0;
   state.spin_still_frames = 0;
@@ -1487,8 +1491,10 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
         const bool peripheral_jump =
             jump_m > kSpinJumpMinM && jump_m < kSpinJumpMaxM &&
             tangential_component > kSpinJumpTangentialRatio * radial_component;
-        const bool rotation_like =
-            std::abs(range_step) > kSwitchRangeStepM || peripheral_jump;
+        // 只用几何判据（切向跳变）判定"换板"：平移靶的 PnP 测距噪声
+        // 经常 >0.12 m，旧的 |range_step| 路径会把正常帧误判成换板并进入 spin。
+        (void)range_step;
+        const bool rotation_like = peripheral_jump;
         if (!rotation_like) {
           state.has_last_confirmed_switch = false;
           state.has_last_switch_delta = false;
@@ -1934,12 +1940,16 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
         break;
       }
       case TrackPhase::kTracking:
-        if (measurement_used) state.last_seen_time = timestamp;
+        if (measurement_used) {
+          state.last_seen_time = timestamp;
+          state.lost_streak = 0;
+        }
         break;
       case TrackPhase::kTempLost:
         if (measurement_used) {
           state.phase = TrackPhase::kTracking;
           state.last_seen_time = timestamp;
+          state.lost_streak = 0;
         }
         break;
     }
@@ -1960,21 +1970,25 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
         break;
       }
       case TrackPhase::kTracking:
-        if (debugEnabled()) {
-          const double pred_yaw = state.model == TrackModel::kSpin
-                                      ? state.spin.plateAngle(state.aim_slot)
-                                      : state.plate_yaw;
-          std::fprintf(stderr,
-                       "[dbg]   TEMP_LOST trigger reason=%s cands=%zu armors=%zu class=%d "
-                       "meas_yaw=%+.2f pred_yaw=%+.2f dyaw=%+.2f pnp=%.1fmm pred=%.1fmm\n",
-                       reject_reason, candidates.size(), armors.size(), state.locked_class_id,
-                       state.last_plate_yaw, pred_yaw,
-                       wrapAngle(state.last_plate_yaw - pred_yaw),
-                       state.has_pnp_error ? state.pnp_error_mm : -1.0,
-                       state.has_prediction_error ? state.prediction_error_mm : -1.0);
+        ++state.lost_streak;
+        if (state.lost_streak >= kTempLostAfterFrames) {
+          if (debugEnabled()) {
+            const double pred_yaw = state.model == TrackModel::kSpin
+                                        ? state.spin.plateAngle(state.aim_slot)
+                                        : state.plate_yaw;
+            std::fprintf(stderr,
+                         "[dbg]   TEMP_LOST trigger streak=%d reason=%s cands=%zu armors=%zu "
+                         "class=%d meas_yaw=%+.2f pred_yaw=%+.2f dyaw=%+.2f pnp=%.1fmm "
+                         "pred=%.1fmm\n",
+                         state.lost_streak, reject_reason, candidates.size(), armors.size(),
+                         state.locked_class_id, state.last_plate_yaw, pred_yaw,
+                         wrapAngle(state.last_plate_yaw - pred_yaw),
+                         state.has_pnp_error ? state.pnp_error_mm : -1.0,
+                         state.has_prediction_error ? state.prediction_error_mm : -1.0);
+          }
+          state.phase = TrackPhase::kTempLost;
+          state.temp_lost_since = timestamp;
         }
-        state.phase = TrackPhase::kTempLost;
-        state.temp_lost_since = timestamp;
         break;
       case TrackPhase::kTempLost: {
         const double lost_sec =
@@ -2461,7 +2475,7 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
 
   Target target;
   // TEMP_LOST 时位置由模型外推；第五讲可以继续跟随，但会限制盲射时间。
-  target.predicted = state.phase == TrackPhase::kTempLost;
+  target.predicted = !measurement_used;
   // 枪口世界坐标交给第五讲做弹道解算（随当前云台姿态旋转，不是固定补偿）。
   target.has_muzzle_offset = has_muzzle_mount;
   target.muzzle_offset = muzzle_world;

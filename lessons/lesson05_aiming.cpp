@@ -301,7 +301,7 @@ constexpr double kSineWindowSec = 8.0;
 constexpr std::size_t kSineMinSamples = 10;
 // 2.5 s 约 0.6 个往复周期：再短，频率/相位在短窗上互相补偿，可能拟合出
 // 一条残差很小、但外推方向错误的慢正弦；实测 15 s 考核窗口下 2.5 s 最稳。
-constexpr double kSineMinSpanSec = 2.5;
+constexpr double kSineMinSpanSec = 1.8;
 constexpr double kSineMinAmpM = 0.06;
 constexpr double kSineMaxResidualM = 0.035;
 constexpr double kSineMinAxisRatio = 4.0;  // 主轴方差/次轴方差，排除圆周运动
@@ -858,6 +858,16 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
   }
 
   // ---- 1. 实测弹速（不是写死的 25 m/s） ----
+  // 控制节拍监测：500 Hz 线程若被阻塞（单拍 >20 ms），恢复后的前 3 拍把
+  // 开火门限收严，避免用停顿期间的陈旧瞄准点继续倾泻。
+  const double control_dt =
+      state.has_command ? secondsBetween(now, state.last_command_time) : 0.0;
+  if (control_dt > 0.020) {
+    state.recovery_ticks = 3;
+  } else if (state.recovery_ticks > 0) {
+    --state.recovery_ticks;
+  }
+
   const double v0 = state.bullet_speed.update(inputs.bullet_speed, now);
   tel.v0 = v0;
   tel.v0_raw = state.bullet_speed.latest_raw;
@@ -1398,10 +1408,11 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
   // 远处预测/测距误差更大，放宽；近处收紧。限幅 [0.5, 2] 防止极端距离下
   // 门限离谱（0.5 倍约 0.18°，2 倍约 2.2°）。
   const double gate_scale = std::clamp(solution.distance / 3.0, 0.5, 2.0);
+  const double recovery_scale = state.recovery_ticks > 0 ? 0.5 : 1.0;
   const double align_tolerance =
       (cold_start ? (2.5 * kPi / 180.0)
                   : (smooth_motion ? kFireAlignRelaxedRad : kFireAlignRad)) *
-      gate_scale;
+      gate_scale * recovery_scale;
   if (inputs.gimbal.valid) {
     yaw_error = wrapPi(desired_yaw - inputs.gimbal.yaw);
     pitch_error = desired_pitch - inputs.gimbal.pitch;
@@ -1409,8 +1420,9 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
     // 但多出来的弹多数是在云台真正偏离 1~3°（换向段）时打出的，
     // 命中率从 94% 掉到 80%，DPS 反而下降。因此保留"当前反馈对准"判断；
     // 角速度仍保留在状态里供调试/后续前馈使用。
-    const double tolerant = spray ? std::max(align_tolerance, kFireAlignSprayRad * gate_scale)
-                                  : align_tolerance;
+    const double tolerant =
+        spray ? std::max(align_tolerance, kFireAlignSprayRad * gate_scale * recovery_scale)
+              : align_tolerance;
     aligned = std::abs(yaw_error) <= tolerant && std::abs(pitch_error) <= tolerant;
     tel.gimbal_yaw_deg = inputs.gimbal.yaw * 180.0 / kPi;
     tel.gimbal_pitch_deg = inputs.gimbal.pitch * 180.0 / kPi;
