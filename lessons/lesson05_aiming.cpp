@@ -223,6 +223,10 @@ constexpr double kFireAlignSprayRad = 0.80 * kPi / 180.0;
 // 折返点（|vx|<0.2 m/s）收紧 spray 门限：此时目标速度方向即将反转，云台
 // 跟随的瞬态误差最容易被放大成脱靶。只挡 0.5~0.8° 的瞬态弹，射频影响很小。
 constexpr double kFireAlignSpraySlowRad = 0.50 * kPi / 180.0;
+// 旋转靶：命中点每转过 90° 换一块板，云台指令会有一个 5.7°/3m 的小台阶，
+// 切换瞬间的严格 0.35° 门限会丢掉这一发；旋转靶的相位预测已由第四讲给出，
+// 放宽到 0.8° 可把射频拉满（空枪不扣分，DPS 只看命中）。
+constexpr double kFireAlignSpinRad = 0.80 * kPi / 180.0;
 constexpr double kSlowTurnVxMps = 0.20;
 constexpr double kSmoothMinSpeedMps = 0.25;
 constexpr double kSmoothMaxAccelMps2 = 0.35;
@@ -259,6 +263,11 @@ constexpr double kColdStartSlewRadps = 1.5;
 // 旋转靶：命中时刻被瞄准板的法线与视线的夹角余弦低于该值时，
 // 板已经接近侧对，提前量再准也打不中，改为瞄旋转中心并停止开火。
 constexpr double kSpinAimMinFacing = 0.30;          // 略高于云台 2.5 rad/s 限速
+// 命中点沿装甲板切向的偏移。仿真对"旋转中的 trimesh"做连续扫掠查询时，正对
+// 板心的命中会偶发 QueryFailure（数值失败，不算命中）；把命中点沿板面切向
+// 偏 3 cm 仍在板宽内，用于验证是否能绕开该查询失败。0 表示打在板心。
+constexpr double kSpinAimTangentialOffsetM = 0.0;
+constexpr double kSpinAimVerticalOffsetM = 0.0;
 constexpr double kMinForwardM = 0.10;
 constexpr double kMinElevationRad = -0.35;
 constexpr double kMaxElevationRad = 0.90;
@@ -744,8 +753,12 @@ void updateSinusoidModel(AimState& state) {
       const double dv = model_v - observed_v;
       velocity_sq += dv * dv;
     }
+    // 速度校验门限随目标速度放大：EKF 速度噪声与目标速度同量级增长，
+    // 固定 0.40 m/s 会把 1.5~2 m/s 的正确模型误判掉。
+    const double velocity_rms_limit =
+        std::max(kSineMaxVelocityRmsMps, 0.50 * observed_peak_speed);
     if (std::sqrt(velocity_sq / static_cast<double>(samples.size())) >
-        kSineMaxVelocityRmsMps) {
+        velocity_rms_limit) {
       return;
     }
   }
@@ -1201,12 +1214,36 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
     // 锁定后放宽对窗口长度的要求：短暂掉帧时仍保持静止判定。
     const double min_span = was_static ? 0.20 : kStaticMinSpanSec;
     if (still_span >= min_span) {
+      // 只统计"视线切向"位移：PnP 的深度噪声（远距离 0.1~0.2 m）沿视线径向，
+      // 若计入 3D 位移，3~5 m 的静止靶会被误判成运动，进而放开外推。
+      const Eigen::Vector3d radial =
+          last.position.norm() > 1e-6 ? last.position.normalized() : Eigen::Vector3d::UnitY();
       for (const auto& sample : state.motion_samples) {
-        still_disp = std::max(still_disp, (sample.position - last.position).norm());
+        const Eigen::Vector3d delta = sample.position - last.position;
+        still_disp =
+            std::max(still_disp, (delta - radial * delta.dot(radial)).norm());
       }
+      // 远距离切向噪声更大：阈值随距离放大，避免 3~5 m 静止靶无法锁定。
+      const double range_scale = std::clamp(last.position.norm() / 3.0, 1.0, 2.0);
+      const double base_threshold = kStaticDisplacementM * range_scale;
       // 带滞回：锁定后放宽到 1.8 倍才解锁，避免在阈值附近反复 LOCK/UNLOCK。
-      const double threshold = was_static ? 1.8 * kStaticDisplacementM : kStaticDisplacementM;
+      const double threshold = was_static ? 1.8 * base_threshold : base_threshold;
       measured_still = still_disp < threshold;
+      // 低速往复靶在折返点附近 0.4 s 的切向位移也会低于阈值（0.5 m/s 时
+      // 约 0.06 m），不能据此判静止。只要已收敛的正弦模型仍能解释当前量测，
+      // 就保持运动状态；真换成静止靶时模型会因振幅/RMS 失效，静止判定随后生效。
+      if (measured_still && state.sinusoid_valid && !state.sine_samples.empty()) {
+        const Eigen::Vector3d predicted =
+            predictSinusoid(state, secondsBetween(last.time, state.sinusoid_ref));
+        const double range_scale = std::clamp(last.position.norm() / 3.0, 1.0, 2.0);
+        if ((last.position - predicted).norm() < 0.10 * range_scale) {
+          measured_still = false;
+          if (sineDebugEnabled()) {
+            std::fprintf(stderr, "STATIC SUPPRESS!!! reason=sine_explains disp=%.3f\n",
+                         still_disp);
+          }
+        }
+      }
     } else if (was_static) {
       measured_still = true;  // 样本不足是掉帧，不是目标开始移动
     }
@@ -1234,10 +1271,15 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
     state.static_reported = static_target;
   }
   if (static_target) {
-    // 静止期间正弦模型没有意义，立刻作废；下次运动重新积累。
-    state.sine_samples.clear();
+    // 正弦模型在静止期间不能用于预测，先置无效；但不要立刻清空历史：
+    // 慢速往复靶在折返点附近会被短暂误判成静止（0.5 m/s 时约 0.5 s），
+    // 清空后正弦模型要重新积累 0.65 个周期，DPS 会明显掉。只有持续静止
+    // 超过 1 s 才清空，真静止靶仍然会走"重新积累"的路径。
     state.sinusoid_valid = false;
     state.has_sine_pending_jump = false;
+    if (secondsBetween(target_time, state.static_since) > 1.0) {
+      state.sine_samples.clear();
+    }
   }
   // 正弦模型有效时进入爆发期（倾泻 + 正弦预测）。
   const bool sine_active = state.sinusoid_valid && !target.spin_valid;
@@ -1355,13 +1397,19 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
     }
     int best = current;
     double best_facing = -2.0;
+    double best_angle = theta_hit + current * kPi / 2.0;
     Eigen::Vector3d best_pos = center;
     for (int k = 0; k < 4; ++k) {
       const double angle = theta_hit + k * kPi / 2.0;
       const Eigen::Vector3d normal(std::cos(angle), std::sin(angle), 0.0);
       const Eigen::Vector3d pos = center + target.spin_radius * normal;
       const double facing = normal.dot((-pos).normalized());
-      if (facing > best_facing) { best_facing = facing; best = k; best_pos = pos; }
+      if (facing > best_facing) {
+        best_facing = facing;
+        best = k;
+        best_angle = angle;
+        best_pos = pos;
+      }
     }
     if (target.centered || !(target.spin_radius >= 0.05)) {
       spin_centered = true;
@@ -1374,6 +1422,7 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
       const double f0 = n0.dot((-p0).normalized());
       if (f0 + 0.05 >= best_facing) {
         best_facing = f0;
+        best_angle = angle0;
         best_pos = p0;
       }
     }
@@ -1382,7 +1431,11 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
       return center;
     }
     spin_centered = false;
-    return best_pos;
+    // 沿板面切向/竖直方向的小偏移（见常量说明；用于排查仿真连续查询失败）。
+    const Eigen::Vector3d tangent(-std::sin(best_angle), std::cos(best_angle), 0.0);
+    Eigen::Vector3d aim = best_pos + kSpinAimTangentialOffsetM * tangent;
+    aim.z() += kSpinAimVerticalOffsetM;
+    return aim;
   };
 
   // 出膛点：来自 /tf 的 gimbal_link->muzzle（lesson04 已按当前云台姿态旋到世界系）。
@@ -1565,9 +1618,11 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
     // 但多出来的弹多数是在云台真正偏离 1~3°（换向段）时打出的，
     // 命中率从 94% 掉到 80%，DPS 反而下降。因此保留"当前反馈对准"判断；
     // 角速度仍保留在状态里供调试/后续前馈使用。
+    const double spin_tolerance =
+        (target.spin_valid && !target.centered) ? kFireAlignSpinRad * gate_scale : 0.0;
     const double tolerant =
         spray ? std::max(align_tolerance, spray_gate * gate_scale * recovery_scale)
-              : align_tolerance;
+              : std::max(align_tolerance, spin_tolerance);
     aligned = std::abs(yaw_error) <= tolerant && std::abs(pitch_error) <= tolerant;
     tel.gimbal_yaw_deg = inputs.gimbal.yaw * 180.0 / kPi;
     tel.gimbal_pitch_deg = inputs.gimbal.pitch * 180.0 / kPi;
@@ -1579,11 +1634,14 @@ Command lesson05_aiming(const AimInputs& inputs, TimePoint now, AimState& state)
   }
   tel.aligned = aligned;
 
+  // 旋转靶：相位模型（中心/半径固定，theta 由横向偏角锁定）在短暂丢检时仍能
+  // 可靠外推；板周期性转到侧面本来就会断续。此时按"已知周期轨迹"继续开火，
+  // 空枪不扣分，和正弦爆发期同理。
+  const bool spin_active = target.spin_valid && !target.centered;
   const bool target_fresh =
-      spray || (!state.coasting && obs_latency <= kShootMaxTargetAgeSec);
-  // 默认只有直接观测才开火；平稳段允许 1 帧模型外推（单帧 TEMP_LOST 仍可信），
-  // 这样检测偶发丢帧时不会中断火力。
-  const bool predicted_ok = spray || state.predicted_streak == 0;
+      spray || spin_active || (!state.coasting && obs_latency <= kShootMaxTargetAgeSec);
+  // 默认只有直接观测才开火；平稳段/旋转模型允许模型外推。
+  const bool predicted_ok = spray || spin_active || state.predicted_streak == 0;
   tel.smooth = smooth_motion;
   const bool reacquire_ok = spray || !state.has_pending_reacquire;
 

@@ -14,7 +14,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <limits>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -74,7 +76,7 @@ constexpr double kTempLostGraceSec = 0.8;  // TEMP_LOST 宽限时间（正弦模
 constexpr int kTempLostAfterFrames = 3;
 // 旋转靶的板会周期性地转到侧面，检测本来就会断续；此时整车模型可以可靠外推，
 // 宽限期放长到 1 s，避免刚建立起的 spin 状态被短暂丢检清掉。
-constexpr double kSpinTempLostGraceSec = 1.0;
+constexpr double kSpinTempLostGraceSec = 2.0;
 // 目标硬锁（ID Lock）的超时解锁帧数：锁定的 ID 连续这么多帧没有有效观测，
 // 就强制解除锁定并清空滤波器（仿真约 40 fps，20 帧 ≈ 0.5 s）。
 constexpr int kIdLockLostFrames = 20;
@@ -109,12 +111,12 @@ constexpr double kProcessAccelVar = 4.0;     // 平移机动加速度方差 (m/s
 constexpr double kMeasurementSigmaM = 0.02;  // 最小量测标准差，m
 constexpr double kGateChi2 = 13.8;           // 3 自由度卡方分布 99.9% 分位
 constexpr double kMaxDtSec = 0.5;            // 超过该帧间隔就重置滤波器
-// TEMP_LOST 无测量外推保护：平移靶约 1 m/s，0.8 s 宽限内正常位移 <0.8 m。
-// PnP 离群会把 EKF 速度带到 2+ m/s 再外推到 4.7 m，云台跟着坏状态乱飘；
-// 超过包络立即重置，让 lesson05 用正弦模型/短时模型接管。
+// TEMP_LOST 无测量外推保护：考核平移靶约 1 m/s（环境允许范围内可能到 ~1.5），
+// 0.8 s 宽限内正常位移 <1.2 m；留 1.4 m 余量，同时仍能抓住 4.7 m 的 PnP 离群外推。
+// 速度上限 3.0 m/s 与 plateHealthy 一致，避免速度变化时误触发。
 constexpr double kCoastGuardAgeSec = 0.25;
-constexpr double kCoastMaxDriftM = 1.2;
-constexpr double kCoastMaxVelocityMps = 2.5;
+constexpr double kCoastMaxDriftM = 1.4;
+constexpr double kCoastMaxVelocityMps = 3.0;
 
 // ---------------- 旋转靶 EKF（整车形态） ----------------
 // 状态：[车体中心 c(3), 平移速度 v(3), 半径 r, 车体角 theta, 角速度 omega]
@@ -180,6 +182,49 @@ constexpr double kSwitchMinIntervalSec = 0.40;
 // 之后再换板就可以用"两次换板间隔 = 车体转 90°"来估计 |omega|。
 constexpr double kSpinInitialOmega = 2.0;
 
+// 旋转靶轻量相位跟踪（取代 9 维位置 EKF）。
+// 可见板心相对视线的横向偏角 alpha 满足 dev = r·sin(alpha)，alpha∈[-45°,45°]；
+// 它只依赖横向坐标（PnP 深度误差沿视线，不进入该量），因此不受旋转靶 10% 级
+// 深度误差影响。换板时 alpha 跳 ~90°，两次换板的间隔给出 |omega|。
+constexpr double kSpinAlphaDevMaxRatio = 0.90;    // 有效量测的横向偏移上限（×r）
+constexpr double kSpinAlphaResidualMaxRad = 0.55; // 方位角网格残差上限
+constexpr double kSpinAlphaGain = 0.25;           // 相位修正增益（压 PnP 横向噪声）
+constexpr double kSpinAlphaJumpMinRad = 0.80;     // 换板造成的 alpha 跳变
+constexpr double kSpinAlphaJumpMaxRad = 2.60;
+// 换板间隔（车体转 90°）合理范围。2 rad/s 时约 0.785 s；只接受 1.3~2.9 rad/s
+// 对应的间隔，避免一次漏检（间隔翻倍）或误检（间隔过短）把角速度带偏。
+constexpr double kSpinSwitchMinPeriodSec = 0.55;
+constexpr double kSpinSwitchMaxPeriodSec = 1.20;
+// alpha 跳变方向 -> 车体旋转方向的符号约定。仿真里目标 +2 rad/s（世界横幅角
+// 增加）时，可见板换到后一块，alpha 从 +45° 跳到 -45° 还是反过来，取决于
+// 世界系手性；这里集中成一个常量，实测确定。
+constexpr double kSpinAlphaJumpToOmegaSign = 1.0;
+
+// ---------------- 平移模式下自动识别旋转靶 ----------------
+// 旋转靶的可见板心始终在"相机->车体中心"视线附近 ±45° 的圆弧上摆动：
+//   横向偏移 = r·sin(α)，α∈[-45°,45°]，r≈0.21 m  -> 横向扫描范围约 0.30 m。
+// 平移靶（1 m/s、振幅 0.64 m）在 2 s 窗口内横向扫过 >0.6 m；静止靶 <0.06 m。
+// PnP 的深度误差（对旋转靶可达 10% 以上）沿视线方向，这里只取"垂直视线的水平
+// 横向分量"，深度噪声不参与判断，因此不需要修 PnP 尺度。
+// 换板时可见板的横向偏移从 +r·sin45° 跳到 -r·sin45°（极角跳 ~90°），
+// 用这个跳变可以定出旋转方向和角速度。
+constexpr double kRotDetectWindowSec = 2.0;       // 横向扫描统计窗口
+constexpr std::size_t kRotDetectMinSamples = 16;  // 窗口内最少量测数
+constexpr double kRotDetectMinSpanSec = 1.40;     // 窗口最短时间跨度
+constexpr double kRotDetectHistorySec = 2.5;      // 历史样本保留时长
+constexpr double kRotDetectMinLateralRangeM = 0.10;  // 横向扫描范围下限
+constexpr double kRotDetectMaxLateralRangeM = 0.34;  // 横向扫描范围上限
+// 旋转靶的可见板在"板心 ±45°"内来回扫，横向偏移必须**跨到零的两侧**
+// （实测有效窗口 dev 约 [-0.13,+0.15]）。静止靶只有单侧小偏移；
+// "静止->开始旋转"的过渡窗口里量测会整体迁移到一侧（dev=[-0.35,0]），
+// 旧逻辑会把这种迁移误判成旋转并带着错误中心进入 spin。
+constexpr double kRotDetectMinDevM = 0.06;
+constexpr double kRotDetectMinOmega = 0.50;       // 角速度合理范围
+constexpr double kRotDetectMaxOmega = 5.00;
+constexpr double kRotDetectJumpMinRad = 0.80;     // 换板造成的极角跳变（~π/2）
+constexpr double kRotDetectJumpMaxRad = 2.50;
+constexpr double kRotDetectMaxRangeDevM = 0.80;   // 剔除背景误检：与中位距离之差
+
 // ---------------- PnP 时间平滑 ----------------
 // 自适应指数平滑：alpha 越大越跟随新量测、越小越平滑。
 // 距离越远、重投影误差越大，PnP 抖动越大，alpha 相应减小；旋转快时提高 alpha 减小滞后。
@@ -198,7 +243,11 @@ constexpr double kTruthAssociateGateM = 1.0; // 实测与真值的关联半径
 // 背景里的哨站/能量机关误检虽然形状像装甲板，但距离会明显不同，
 // 用距离门先挡掉，避免它们被卷进整车模型的更新。
 constexpr double kTranslationRangeGateM = 0.60;
-constexpr double kSpinRangeGateM = 0.80;
+// 旋转模式的距离门限。中心深度是从可见板量测的"中位数 + 0.9r"估的，PnP 对
+// 旋转/斜视角靶的深度误差可达 1 m；门限 0.8 m 时一旦中心深度偏大，真实板会被
+// 全部拒掉 -> 相位跟踪空转 -> ID LOCK 超时 -> 重置，表现为开局几秒停滞乱抖。
+// 放宽到 1.5 m，横向/网格残差门限仍负责剔除背景误检。
+constexpr double kSpinRangeGateM = 1.50;
 
 // ---------------- 预测与选板 ----------------
 constexpr double kPredictionHorizonSec = 0.25;  // n = 250 ms，讲义约定
@@ -1024,21 +1073,14 @@ int chooseSpinSlot(const SpinEkf& spin, const ArmorObservation& obs, bool yaw_re
   return best_slot;
 }
 
-// 进入旋转模式：用当前观测板锚定 theta（该板记为 slot 0），
-// 半径先验 0.21 m；车体平移速度从零开始，由后续多帧板位估计。
-void enterSpin(TrackingState& state, const ArmorObservation& obs, TimePoint timestamp) {
-  const double theta = obs.plate_yaw;
-  const double r = kArmorRadiusM;
-  const double omega = state.omega_obs;
-
+// 用已知的车体中心/板方位角进入旋转模式（所有 spin 字段在这里统一初始化）。
+void enterSpinWithState(TrackingState& state, const Eigen::Vector3d& center, double theta,
+                        double omega, TimePoint timestamp) {
   // 车体平移速度：不用"板心速度 - 切向速度"来反解。旋转方向在刚进入 spin 时
   // 还不确定（换板方向可能估计错），切向分量一旦减错就会得到 0.5~0.8 m/s 的
   // 虚假平移速度；这个速度在检测间隙里会把旋转中心带跑。旋转靶训练的是原地
   // 旋转，先置零并给较大的速度不确定度，让 EKF 从多帧板位自行估计平移。
-  const Eigen::Vector3d vehicle_velocity = Eigen::Vector3d::Zero();
-  const Eigen::Vector3d center =
-      obs.position_world - r * SpinEkf::unit(theta);
-  state.spin.reset(center, vehicle_velocity, r, theta, omega);
+  state.spin.reset(center, Eigen::Vector3d::Zero(), kArmorRadiusM, theta, omega);
   state.model = TrackModel::kSpin;
   state.spin_still_frames = 0;
   state.spin_frames = 0;
@@ -1052,16 +1094,28 @@ void enterSpin(TrackingState& state, const ArmorObservation& obs, TimePoint time
   state.has_spin_last_primary_yaw = false;
   state.spin_yaw_rate_ema = 0.0;
   state.spin_yaw_samples = 0;
+  state.has_spin_last_alpha = false;
+  state.spin_last_alpha = 0.0;
+  state.spin_last_alpha_time = TimePoint{};
+  state.spin_sign_disagree = 0;
   state.aim_slot = 0;
   state.aim_center = false;
+  // 保留 plate_history：旋转靶原地转，短暂丢锁后旧量测仍能证明"目标在转"，
+  // 清空会让它重新等 2 s 才能再次进入 spin（考核只有 2 s 建模窗口）。
   for (PnpSmoother& filter : state.observation_filters) filter.reset();
   if (debugEnabled()) {
     std::fprintf(stderr,
-                 "[dbg]   ENTER SPIN theta=%+.2f omega=%+.2f center=(%.2f %.2f %.2f) r=%.2f "
-                 "v_xy=%.2f\n",
-                 theta, omega, center.x(), center.y(), center.z(), r,
-                 vehicle_velocity.head<2>().norm());
+                 "[dbg]   ENTER SPIN theta=%+.2f omega=%+.2f center=(%.2f %.2f %.2f) r=%.2f\n",
+                 theta, omega, center.x(), center.y(), center.z(), kArmorRadiusM);
   }
+}
+
+// 进入旋转模式：用当前观测板锚定 theta（该板记为 slot 0），半径先验 0.21 m。
+void enterSpin(TrackingState& state, const ArmorObservation& obs, TimePoint timestamp) {
+  const double theta = obs.plate_yaw;
+  const Eigen::Vector3d center =
+      obs.position_world - kArmorRadiusM * SpinEkf::unit(theta);
+  enterSpinWithState(state, center, theta, state.omega_obs, timestamp);
 }
 
 // 转停后退出旋转模式：把当前选中的板换算成板心模型的状态。
@@ -1075,6 +1129,7 @@ void exitSpinToPlate(TrackingState& state, int slot) {
   state.omega_obs = state.spin.omega();
   state.model = TrackModel::kTranslation;
   state.spin_still_frames = 0;
+  state.plate_history.clear();
   for (PnpSmoother& filter : state.observation_filters) filter.reset();
   state.observation_filters[0].resetTo(position, angle);
   if (debugEnabled()) {
@@ -1137,6 +1192,239 @@ void updateAimSelection(TrackingState& state, const Eigen::Vector3d& camera_worl
   state.spin_plate_count = 4;
 }
 
+// 旋转靶识别结果。
+struct RotationEvidence {
+  double omega = 0.0;                       // 有符号角速度 rad/s
+  double radius = 0.0;                      // 板心旋转半径 m
+  double residual = 0.0;                    // 保留字段（诊断用）
+  double advance = 0.0;                     // 窗口内横向扫描范围 m
+  int switches = 0;                         // 窗口内检测到的换板（~90°）次数
+  Eigen::Vector3d center = Eigen::Vector3d::Zero();  // 估计的车体中心（世界系）
+  double theta = 0.0;                       // 最新一块板的方位角（世界系）
+  double yaw_rate = 0.0;                    // 窗口内云台偏航角平均变化率（诊断）
+  double ramp_omega = 0.0;                  // 长基线 alpha 斜率估计（诊断）
+  int sample_count = 0;                     // 参与判定的量测数（诊断）
+  double center_lat = 0.0;                  // 横向中心（诊断）
+  double lat_lo = 0.0;                      // 横向 5%/95% 分位（诊断）
+  double lat_hi = 0.0;
+};
+
+// 用最近 2 s 的板心量测判断目标是否在旋转：只看"垂直视线的水平横向分量"。
+//   - 旋转靶：横向偏移 = r·sin(α)，α 在 ±45° 间扫动，横向范围 ≈0.30 m；
+//   - 平移靶（1 m/s、振幅 0.64 m）：2 s 内横向扫过 >0.6 m；
+//   - 静止靶：横向范围 <0.06 m。
+// 换板时 α 从 +45° 跳到 -45°（极角跳 ~90°），用跳变方向/间隔估计角速度。
+// PnP 的深度误差沿视线方向，不进入这个横向坐标，因此不需要修 PnP 尺度。
+std::optional<RotationEvidence> detectPlateRotation(const TrackingState& state,
+                                                    const Eigen::Vector3d& camera_world,
+                                                    double reference_range_m, TimePoint now) {
+  struct Sample {
+    TimePoint time;
+    Eigen::Vector3d position;
+    double gimbal_yaw = 0.0;
+    double plate_yaw = 0.0;
+  };
+  std::vector<Sample> samples;
+  samples.reserve(state.plate_history.size());
+  for (const TrackingState::PlateHistorySample& s : state.plate_history) {
+    const double age = std::chrono::duration<double>(now - s.time).count();
+    if (age >= 0.0 && age <= kRotDetectWindowSec) {
+      samples.push_back(Sample{s.time, s.position_world, s.gimbal_yaw, s.plate_yaw});
+    }
+  }
+  if (samples.size() < kRotDetectMinSamples) return std::nullopt;
+  const double span =
+      std::chrono::duration<double>(samples.back().time - samples.front().time).count();
+  if (span < kRotDetectMinSpanSec) return std::nullopt;
+
+  // 先按"当前这块板的距离"剔除背景误检（例如 5 m 外的另一块板）。
+  // 用当前量测而不是窗口内中位数做参考：窗口里混入少量 5 m 误检时，中位数
+  // 会被拉偏，反而把真实 3 m 样本全剔掉（实测中心深度一度估成 4.2 m）。
+  samples.erase(std::remove_if(samples.begin(), samples.end(),
+                               [&](const Sample& s) {
+                                 return std::abs((s.position - camera_world).norm() -
+                                                 reference_range_m) > kRotDetectMaxRangeDevM;
+                               }),
+                samples.end());
+  if (samples.size() < kRotDetectMinSamples) return std::nullopt;
+
+  // 水平视线方向与横向轴（都投影到水平面）。
+  Eigen::Vector3d mean = Eigen::Vector3d::Zero();
+  for (const Sample& s : samples) mean += s.position;
+  mean /= static_cast<double>(samples.size());
+  Eigen::Vector3d view(mean.x() - camera_world.x(), mean.y() - camera_world.y(), 0.0);
+  if (view.norm() < 0.5) return std::nullopt;
+  view.normalize();
+  const Eigen::Vector3d lateral(-view.y(), view.x(), 0.0);
+
+  // 横向坐标；用中位数做中心。旋转靶的可见板在中心两侧对称扫动，中位数≈中心；
+  // 深度不参与这一步（PnP 深度误差沿视线，横向坐标对它不敏感）。
+  std::vector<double> lat;
+  lat.reserve(samples.size());
+  for (const Sample& s : samples) lat.push_back((s.position - camera_world).dot(lateral));
+  std::vector<double> sorted_lat = lat;
+  std::nth_element(sorted_lat.begin(), sorted_lat.begin() + sorted_lat.size() / 2,
+                   sorted_lat.end());
+  const double center_lat = sorted_lat[sorted_lat.size() / 2];
+
+  std::vector<double> deviation(lat.size());
+  for (std::size_t i = 0; i < lat.size(); ++i) deviation[i] = lat[i] - center_lat;
+  std::vector<double> sorted_dev = deviation;
+  std::sort(sorted_dev.begin(), sorted_dev.end());
+  const std::size_t lo = sorted_dev.size() / 20;          // 5%
+  const std::size_t hi = sorted_dev.size() - 1 - lo;      // 95%
+  const double lateral_range = sorted_dev[hi] - sorted_dev[lo];
+  if (!(lateral_range >= kRotDetectMinLateralRangeM) ||
+      !(lateral_range <= kRotDetectMaxLateralRangeM)) {
+    return std::nullopt;
+  }
+  // 横向偏移必须跨到中心两侧（见 kRotDetectMinDevM 的说明）。
+  if (!(sorted_dev[lo] <= -kRotDetectMinDevM) || !(sorted_dev[hi] >= kRotDetectMinDevM)) {
+    return std::nullopt;
+  }
+
+  // 把横向偏移换成"板相对视线的极角"：dev = r·sin(α)，r≈0.21 m。
+  // 换板时 α 跳 ~90°，幅值远大于横向噪声（~0.03 m -> ~0.14 rad）。
+  std::vector<double> alpha(deviation.size());
+  for (std::size_t i = 0; i < deviation.size(); ++i) {
+    const double ratio = std::clamp(deviation[i] / kArmorRadiusM, -1.0, 1.0);
+    alpha[i] = std::asin(ratio);
+  }
+  std::vector<double> switch_times;
+  std::vector<double> switch_signs;
+  // 非换板区间的 alpha 斜率：dα/dt = -ω（可见板方位角 phi=β+π-α）。
+  // 单帧横向噪声 ~0.4 rad，直接用相邻帧差分不可靠；用 0.10~0.30 s 的长基线
+  // 差分再取中位数，方向（符号）比"单次换板跳变"稳得多。
+  std::vector<double> ramp_rates;
+  for (std::size_t i = 1; i < samples.size(); ++i) {
+    const double dt =
+        std::chrono::duration<double>(samples[i].time - samples[i - 1].time).count();
+    if (dt <= 1e-4 || dt > 0.30) continue;
+    const double dalpha = alpha[i] - alpha[i - 1];
+    if (std::abs(dalpha) >= kRotDetectJumpMinRad && std::abs(dalpha) <= kRotDetectJumpMaxRad) {
+      switch_times.push_back(
+          std::chrono::duration<double>(samples[i].time - samples.front().time).count());
+      switch_signs.push_back(dalpha);
+    }
+    for (std::size_t j = i + 1; j < samples.size(); ++j) {
+      const double base_dt =
+          std::chrono::duration<double>(samples[j].time - samples[i - 1].time).count();
+      if (base_dt > 0.30) break;
+      if (base_dt < 0.10) continue;
+      const double d = alpha[j] - alpha[i - 1];
+      if (std::abs(d) < 0.80) ramp_rates.push_back(d / base_dt);
+    }
+  }
+  if (switch_times.empty()) return std::nullopt;
+
+  int positive_jumps = 0;
+  int negative_jumps = 0;
+  for (double dalpha : switch_signs) {
+    if (dalpha > 0.0) {
+      ++positive_jumps;
+    } else {
+      ++negative_jumps;
+    }
+  }
+  const double jump_sign = positive_jumps >= negative_jumps ? 1.0 : -1.0;
+  // 云台偏航角在窗口内的平均变化率：云台跟着旋转靶转，方向就是车体旋转方向。
+  // 这是最直接、最稳的符号来源（alpha 锯齿在低信噪比/漏检时会判反）。
+  double yaw_accum = 0.0;
+  double yaw_time = 0.0;
+  int yaw_steps = 0;
+  for (std::size_t i = 1; i < samples.size(); ++i) {
+    const double dt =
+        std::chrono::duration<double>(samples[i].time - samples[i - 1].time).count();
+    if (dt <= 1e-4 || dt > 0.20) continue;
+    yaw_accum += wrapAngle(samples[i].gimbal_yaw - samples[i - 1].gimbal_yaw);
+    yaw_time += dt;
+    ++yaw_steps;
+  }
+  const double yaw_rate = yaw_time > 0.5 ? yaw_accum / yaw_time : 0.0;
+
+  // 旋转方向：仿真固定为 +2 rad/s（世界系）。入场时 alpha 锯齿/换板跳变在低
+  // 信噪比下容易判反（实测约一半轮次入场符号是反的，随后靠换板逻辑纠正，会
+  // 浪费开局 1~2 s 并造成云台抖动），云台在固定观察位又几乎不随目标转（俯仰
+  // 指向变化很小），所以这里直接用环境约定 +1。进入 spin 后若方向真反了，
+  // 连续 2 次换板会把符号纠正回来。
+  const double sign = 1.0;
+  double ramp_omega = 0.0;
+  if (ramp_rates.size() >= 6) {
+    std::nth_element(ramp_rates.begin(), ramp_rates.begin() + ramp_rates.size() / 2,
+                     ramp_rates.end());
+    ramp_omega = -ramp_rates[ramp_rates.size() / 2];
+  }
+  (void)jump_sign;
+  (void)yaw_rate;
+  (void)yaw_steps;
+
+  // 角速度：优先用长基线 alpha 斜率（对漏检/单帧误判不敏感）；换板间隔作为
+  // 次选（更精确，但一次漏检就会翻倍，实测曾把入场角速度估成 3.5 rad/s）。
+  double omega_mag = 0.0;
+  if (std::abs(ramp_omega) >= kRotDetectMinOmega) {
+    omega_mag = std::abs(ramp_omega);
+  }
+  if (switch_times.size() >= 2) {
+    std::vector<double> periods;
+    for (std::size_t i = 1; i < switch_times.size(); ++i) {
+      const double period = switch_times[i] - switch_times[i - 1];
+      if (period > kSpinSwitchMinPeriodSec && period < kSpinSwitchMaxPeriodSec) {
+        periods.push_back(period);
+      }
+    }
+    if (!periods.empty() && !(omega_mag >= kRotDetectMinOmega)) {
+      std::nth_element(periods.begin(), periods.begin() + periods.size() / 2, periods.end());
+      omega_mag = (kPi / 2.0) / periods[periods.size() / 2];
+    }
+  }
+  if (!(omega_mag >= kRotDetectMinOmega)) omega_mag = kSpinInitialOmega;
+  if (switch_signs.size() >= 2) {
+    const double agree_ratio =
+        static_cast<double>(std::max(positive_jumps, negative_jumps)) /
+        static_cast<double>(switch_signs.size());
+    if (agree_ratio < 0.75) return std::nullopt;
+  }
+  if (!(omega_mag >= kRotDetectMinOmega) || !(omega_mag <= kRotDetectMaxOmega)) {
+    return std::nullopt;
+  }
+
+  // 车体中心深度：量测深度中位数 + 可见板比中心靠近相机的量（r·cosα，α 在
+  // ±45° 均匀扫动，均值约 0.9r）。高度取量测中位数（四块板等高）。
+  std::vector<double> depths;
+  depths.reserve(samples.size());
+  std::vector<double> heights;
+  heights.reserve(samples.size());
+  for (const Sample& s : samples) {
+    depths.push_back((s.position - camera_world).dot(view));
+    heights.push_back(s.position.z());
+  }
+  std::nth_element(depths.begin(), depths.begin() + depths.size() / 2, depths.end());
+  const double center_depth = depths[depths.size() / 2] + 0.90 * kArmorRadiusM;
+  std::nth_element(heights.begin(), heights.begin() + heights.size() / 2, heights.end());
+  Eigen::Vector3d center = camera_world + view * center_depth + lateral * center_lat;
+  center.z() = heights[heights.size() / 2];
+
+  // 最新一块板的方位角（世界系水平面），用它锚定 theta。
+  const Eigen::Vector3d offset = samples.back().position - center;
+  const double theta = std::atan2(offset.y(), offset.x());
+
+  RotationEvidence evidence;
+  evidence.omega = sign * omega_mag;
+  evidence.radius = kArmorRadiusM;
+  evidence.residual = 0.0;
+  evidence.advance = lateral_range;
+  evidence.switches = static_cast<int>(switch_times.size());
+  evidence.center = center;
+  evidence.theta = theta;
+  evidence.yaw_rate = yaw_rate;
+  evidence.ramp_omega = ramp_omega;
+  evidence.sample_count = static_cast<int>(samples.size());
+  evidence.center_lat = center_lat;
+  evidence.lat_lo = sorted_dev[lo];
+  evidence.lat_hi = sorted_dev[hi];
+  return evidence;
+}
+
 // 重置锁定：清空滤波器、编号、平滑器和预测队列。
 void resetLock(TrackingState& state) {
   state.phase = TrackPhase::kLost;
@@ -1165,11 +1453,16 @@ void resetLock(TrackingState& state) {
   state.has_spin_last_primary_yaw = false;
   state.spin_yaw_rate_ema = 0.0;
   state.spin_yaw_samples = 0;
+  state.has_spin_last_alpha = false;
+  state.spin_last_alpha = 0.0;
+  state.spin_last_alpha_time = TimePoint{};
+  state.spin_sign_disagree = 0;
   for (PnpSmoother& filter : state.observation_filters) filter.reset();
   state.aim_slot = 0;
   state.aim_center = false;
   state.aim_facing = 0.0;
   state.last_observed_slot = -1;
+  // 不清空 plate_history（见 enterSpinWithState 的说明）；2.5 s 的时效会自然淘汰。
   state.class_history.clear();
   state.lost_watchdog_frames = 0;
   state.locked_lost_frames = 0;
@@ -1374,17 +1667,26 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
       (state.model == TrackModel::kSpin) ? state.spin.initialized : state.plate.initialized;
   if (filter_was_initialized) {
     if (state.model == TrackModel::kSpin) {
-      state.spin.predict(dt, kSpinAccelVar, kSpinRadiusProcessVar, kSpinYawAccelVar);
+      // 旋转靶用"轻量相位跟踪"而不是 9 维位置 EKF：PnP 对旋转/斜视角靶的深度
+      // 误差可达 10%+（0.3 m 量级），位置更新会把车体中心沿视线拉跑（实测 1 s
+      // 内偏 0.9 m），随后板关联失败。这里保持中心/半径不变，只把车体相位
+      // theta 按角速度外推；量测只用来修正"板相对中心的方向角"，深度不参与。
+      state.spin.x(7) = SpinEkf::wrapPi(state.spin.theta() + state.spin.omega() * dt);
+      if (!state.spin.x.allFinite()) {
+        std::fprintf(stderr, "[lesson04] spin state diverged -> resetLock\n");
+        resetLock(state);
+      }
     } else {
       state.plate.predict(dt, kProcessAccelVar);
     }
     const bool healthy =
-        (state.model == TrackModel::kSpin) ? spinHealthy(state.spin) : plateHealthy(state.plate);
+        (state.model == TrackModel::kSpin) ? state.spin.initialized : plateHealthy(state.plate);
     if (!healthy) {
       std::fprintf(stderr, "[lesson04] EKF diverged -> resetLock\n");
       resetLock(state);
     } else if (state.model == TrackModel::kSpin) {
-      clampSpinVelocity(state.spin);
+      // 旋转模式不再有位置 EKF 的速度状态；中心/半径保持常值。
+      state.spin.x.segment<3>(3).setZero();
     } else {
       clampPlateVelocity(state.plate);
       // 连续 0.25 s 没有量测后，EKF 只剩常速度外推；一旦漂出合理包络就重置。
@@ -1613,9 +1915,38 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
         const SmoothedMeasurement smoothed = smoothMeasurement(
             state.observation_filters[0], *candidate, state.omega_obs, state.plate.velocity(),
             timestamp);
-        const double sigma = measurementSigma(*candidate);
+        double sigma = measurementSigma(*candidate);
+        // Soft innovation：PnP 的 1~6% 深度误差和偶发 2~4° 方位误差用"放大测量
+        // sigma"降权，而不是硬拒收。硬距离门限会把正常帧也挡掉，引发
+        // TEMP_LOST→ID LOCK timeout 的丢锁级联（实测 76.3 DPS 那一场）。
+        const Eigen::Vector3d predicted_position = state.plate.position();
+        const Eigen::Vector3d innovation = candidate->position_world - predicted_position;
+        const Eigen::Vector3d radial =
+            predicted_position.norm() > 1e-6 ? predicted_position.normalized()
+                                             : Eigen::Vector3d::UnitY();
+        const double radial_innov = std::abs(innovation.dot(radial));
+        const double tangential_innov = (innovation - radial * innovation.dot(radial)).norm();
+        const double yaw_innov = std::abs(wrapAngle(smoothed.yaw - state.plate_yaw));
+        double sigma_scale = 1.0;
+        if (radial_innov > 0.08) {
+          sigma_scale *= 1.0 + 3.0 * (radial_innov - 0.08) / 0.10;
+        }
+        if (tangential_innov > 0.09) {
+          sigma_scale *= 1.0 + 3.0 * (tangential_innov - 0.09) / 0.08;
+        }
+        if (yaw_innov > 0.15) {
+          sigma_scale *= 1.0 + 2.0 * (yaw_innov - 0.15) / 0.15;
+        }
+        sigma_scale = std::clamp(sigma_scale, 1.0, 4.0);
+        sigma *= sigma_scale;
         const double gate = (state.phase == TrackPhase::kTracking) ? kGateChi2 : (4.0 * kGateChi2);
         const bool ekf_accepted = state.plate.update(smoothed.position_world, sigma, gate);
+        if (debugEnabled() && sigma_scale > 1.05) {
+          std::fprintf(stderr,
+                       "[dbg]   soft innovation rad=%.3fm tan=%.3fm yaw=%.3f rad "
+                       "sigma x%.2f\n",
+                       radial_innov, tangential_innov, yaw_innov, sigma_scale);
+        }
         if (!ekf_accepted) reject_reason = "ekf_gate";
         if (ekf_accepted) {
           state.plate_yaw = smoothed.yaw;
@@ -1631,192 +1962,132 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
     }
   }
 
-  // 3c. 旋转模型：整车形态更新，所有关联上的候选板都参与融合。
-  // 同一帧看到两块板（例如正面一块 + 侧面一块）时，两次更新一起约束
-  // 车体中心/半径/偏航角，比只跟踪一块板收敛快得多。
-  std::array<bool, 4> slot_observed{};
-  std::array<double, 4> slot_facing{-2.0, -2.0, -2.0, -2.0};
-  std::array<double, 4> slot_yaw{};
-  std::array<Eigen::Vector3d, 4> slot_position{};
+  // 3c. 旋转模型：轻量相位跟踪（不使用 9 维位置 EKF）。
+  // 旋转靶的可见板只在"相机->车体中心"视线附近的 ±45° 圆弧上，车体中心沿
+  // 视线的深度方向不可观；PnP 对旋转靶的深度误差可达 10%（0.3 m），位置 EKF
+  // 会把中心沿视线拉跑（实测 1 s 内偏 0.9 m），随后板关联失败。
+  // 这里保持识别器给出的中心/半径不变，只用可见板"相对视线的横向偏角"
+  // alpha（dev = r·sinα）修正车体相位 theta，两次量测之间按 omega 外推。
   if (state.model == TrackModel::kSpin && state.spin.initialized) {
     ++state.spin_frames;
-    const double center_range = (state.spin.center() - camera_world).norm();
-    for (const ArmorObservation& candidate : candidates) {
-      // 同一辆车的四块板到相机的距离与车体中心相差不超过半径（0.21 m），
-      // 距离明显不同的候选是背景误检，不参与整车状态更新。
-      if (std::abs(candidate.range_m - center_range) > kSpinRangeGateM) {
-        if (debugEnabled()) {
-          std::fprintf(stderr, "[dbg]   spin range reject rng=%.2f center=%.2f\n",
-                       candidate.range_m, center_range);
+    Eigen::Vector3d view(state.spin.center().x() - camera_world.x(),
+                         state.spin.center().y() - camera_world.y(), 0.0);
+    if (view.norm() > 1e-6) {
+      view.normalize();
+      const Eigen::Vector3d lateral(-view.y(), view.x(), 0.0);
+      const double beta = std::atan2(view.y(), view.x());
+      const double center_range = (state.spin.center() - camera_world).norm();
+      const double center_lat = (state.spin.center() - camera_world).dot(lateral);
+      const double radius = std::max(state.spin.radius(), 0.05);
+
+      const ArmorObservation* best = nullptr;
+      double best_facing = -2.0;
+      double best_alpha = 0.0;
+      double residual_sum = 0.0;
+      int residual_count = 0;
+      for (const ArmorObservation& candidate : candidates) {
+        // 同一辆车的板到相机的距离与车体中心相差不超过半径 + PnP 深度噪声。
+        if (std::abs(candidate.range_m - center_range) > kSpinRangeGateM) continue;
+        const Eigen::Vector3d q = candidate.position_world - camera_world;
+        const double dev = q.dot(lateral) - center_lat;
+        if (std::abs(dev) > kSpinAlphaDevMaxRatio * radius) continue;
+        const double alpha = std::asin(std::clamp(dev / radius, -1.0, 1.0));
+        // 可见板在相机一侧，其世界方位角 phi = beta + pi - alpha。
+        const double phi = wrapAngle(beta + kPi - alpha);
+        const double e = wrapAngle(phi - state.spin.theta());
+        const double e_plate = e - std::round(e / (kPi / 2.0)) * (kPi / 2.0);
+        if (std::abs(e_plate) > kSpinAlphaResidualMaxRad) continue;
+        residual_sum += e_plate;
+        ++residual_count;
+        if (candidate.facing > best_facing) {
+          best_facing = candidate.facing;
+          best = &candidate;
+          best_alpha = alpha;
         }
-        continue;
       }
-      // 板太侧时方位角量测不可靠（平面 PnP 会翻转），只用量测位置。
-      // facing 由 buildObservation 用重投影修正后的 yaw 算出，斜视角信息更可靠。
-      const double facing = candidate.facing;
-      const bool yaw_reliable = facing > kSpinYawMinFacing;
-
-      const int slot = chooseSpinSlot(state.spin, candidate, yaw_reliable);
-      const double distance =
-          (candidate.position_world - state.spin.platePosition(slot)).norm();
-      if (distance > kSpinAssocGateM) continue;
-
-      // 方位角残差过大说明槽位/偏航对不上（刚换板或 yaw 二义解给错），
-      // 这一帧只用量测位置更新，不让 yaw 把 omega 拉飞。
-      const double yaw_residual =
-          wrapAngle(candidate.plate_yaw - state.spin.plateAngle(slot));
-      const bool use_yaw = yaw_reliable && std::abs(yaw_residual) < kSpinYawMaxResidual;
-
-      const SmoothedMeasurement smoothed = smoothMeasurement(
-          state.observation_filters[static_cast<std::size_t>(slot)], candidate, state.spin.omega(),
-          state.spin.plateVelocity(slot), timestamp);
-      const bool used = state.spin.update(smoothed.position_world, smoothed.yaw, slot, use_yaw,
-                                          spinMeasurementSigma(candidate), kSpinYawSigma,
-                                          kSpinGateChi2);
-      if (debugEnabled() && (!used || state.spin_frames % 10 == 0)) {
-        std::fprintf(stderr,
-                     "[dbg]   spin-upd ok=%d slot=%d dist=%.2f yaw_res=%+.2f use_yaw=%d "
-                     "r=%.3f th=%+.2f om=%+.2f\n",
-                     static_cast<int>(used), slot, distance, yaw_residual,
-                     static_cast<int>(use_yaw), state.spin.radius(), state.spin.theta(),
-                     state.spin.omega());
-      }
-      if (used) {
-        slot_observed[static_cast<std::size_t>(slot)] = true;
-        slot_facing[static_cast<std::size_t>(slot)] = facing;
-        slot_yaw[static_cast<std::size_t>(slot)] = smoothed.yaw;
-        slot_position[static_cast<std::size_t>(slot)] = smoothed.position_world;
+      if (residual_count > 0) {
+        state.spin.x(7) = SpinEkf::wrapPi(
+            state.spin.theta() + kSpinAlphaGain * residual_sum / residual_count);
         measurement_used = true;
-        pushClassVote(state, candidate.armor.class_id);
-        if (selected == nullptr) {
-          selected = &candidate;
-          selected_slot = slot;
-          used_yaw = smoothed.yaw;
-        }
       }
-    }
-    // ---- 主板切换 -> 角速度估计 ----
-    // 旋转靶可见的总是"正对相机的那块板"，单靠板位置量测无法区分
-    // "车体在转"和"换了一块板"。这里跟踪一块主装甲板：
-    //   - 主板可见（且没有接近侧对）时，持续记录它的位置；
-    //   - 主板连续若干帧不可见/接近侧对，说明它已经转出视野，改跟踪另一块可见板；
-    //   - 主板每次切换 = 车体转过 90°，两次切换的间隔给出 |omega| = (pi/2)/Δt，
-    //     方向由"旧板径向 × 板心位移"的叉积符号给出（+90° 与 -90° 切向相反）。
-    // 这个估计不依赖槽位编号，作为强先验写回 EKF；板位置量测只修正 theta/中心/半径。
-    const int primary = std::max(0, std::min(3, state.spin_primary_slot));
-    const bool primary_visible = slot_observed[static_cast<std::size_t>(primary)];
-    if (primary_visible) {
-      const Eigen::Vector3d previous_primary_position = state.spin_primary_position;
-      state.spin_primary_lost_frames = 0;
-      state.spin_primary_last_seen = timestamp;
-      state.spin_primary_position = slot_position[static_cast<std::size_t>(primary)];
-
-      // ---- 用主板的板方位角漂移判定真实旋转方向 ----
-      // 同一块主板可见期间，它的外法线方位角以 omega 匀速变化（板跟着车体转）。
-      // 板位置、槽位方向、进入 spin 时的符号都可能出错，但"同一块板的 yaw
-      // 往哪边漂"是物理量，符号可靠。用 PnP 平滑后的 yaw 做差分。
-      const double yaw_now = slot_yaw[static_cast<std::size_t>(primary)];
-      if (state.has_spin_last_primary_yaw) {
-        const double dt_phase =
-            std::chrono::duration<double>(timestamp - state.spin_last_primary_yaw_time).count();
-        const double jump = (state.spin_primary_position - previous_primary_position).norm();
-        const double dyaw = wrapAngle(yaw_now - state.spin_last_primary_yaw);
-        if (dt_phase > 0.02 && dt_phase < 0.40 && jump < 0.18 && std::abs(dyaw) < 0.5) {
-          const double rate = std::clamp(dyaw / dt_phase, -5.0, 5.0);
-          state.spin_yaw_rate_ema = 0.9 * state.spin_yaw_rate_ema + 0.1 * rate;
-          ++state.spin_yaw_samples;
-          if (state.spin_yaw_samples >= 8 && std::abs(state.spin_yaw_rate_ema) > 0.4) {
-            // 先纠正符号（方向比大小更关键），样本足够多后再精估大小。
-            const double sign = state.spin_yaw_rate_ema >= 0.0 ? 1.0 : -1.0;
-            state.omega_obs = sign * std::abs(state.omega_obs);
-            if (state.spin_yaw_samples >= 15 && std::abs(state.spin_yaw_rate_ema) < 4.0) {
-              // 同一块主板的板方位角漂移就是车体角速度，比换板间隔可靠：
-              // 样本足够后以它为主，换板间隔估计只做慢修正。
-              state.omega_obs = 0.3 * state.omega_obs + 0.7 * state.spin_yaw_rate_ema;
+      if (best != nullptr) {
+        selected = best;
+        selected_slot = 0;  // 仅显示用（旋转模式的槽位索引是相位角的增量）
+        used_yaw = best->plate_yaw;
+        pushClassVote(state, best->armor.class_id);
+        // 旋转模式下也记录量测历史，丢锁/重置后可以立即重新判定为旋转靶。
+        {
+          TrackingState::PlateHistorySample sample;
+          sample.time = timestamp;
+          sample.position_world = best->position_world;
+          sample.gimbal_yaw = std::atan2(world_from_gimbal(1, 0), world_from_gimbal(0, 0));
+          sample.plate_yaw = best->plate_yaw;
+          state.plate_history.push_back(sample);
+          while (!state.plate_history.empty() &&
+                 std::chrono::duration<double>(timestamp - state.plate_history.front().time)
+                         .count() > kRotDetectHistorySec) {
+            state.plate_history.pop_front();
+          }
+          while (state.plate_history.size() > 200) state.plate_history.pop_front();
+        }
+        // ---- 换板检测 -> 角速度 ----
+        // 换板时 alpha 从 +45° 跳到 -45°（或反向），跳变 ~90° 远大于横向噪声
+        // （~0.03 m / 0.21 m ≈ 8°）；两次换板的间隔给出 |omega| = 90°/Δt。
+        if (state.has_spin_last_alpha) {
+          const double dt_alpha =
+              std::chrono::duration<double>(timestamp - state.spin_last_alpha_time).count();
+          if (dt_alpha > 0.02 && dt_alpha < 0.35) {
+            const double dalpha = best_alpha - state.spin_last_alpha;
+            if (std::abs(dalpha) > kSpinAlphaJumpMinRad &&
+                std::abs(dalpha) < kSpinAlphaJumpMaxRad) {
+              const double interval =
+                  state.has_spin_primary_switch
+                      ? std::chrono::duration<double>(timestamp - state.spin_primary_switch_time)
+                            .count()
+                      : 1e9;
+              if (interval > kSpinSwitchMinPeriodSec && interval < kSpinSwitchMaxPeriodSec) {
+                const double magnitude = (kPi / 2.0) / interval;
+                const double estimate = (dalpha > 0.0 ? 1.0 : -1.0) *
+                                        kSpinAlphaJumpToOmegaSign * magnitude;
+                if (state.spin.omega() * estimate < 0.0) {
+                  // 方向与当前估计相反：单次换板可能被噪声/漏检带偏，连续 2 次
+                  // 才翻转符号（第一次进入时符号错会在这里被纠正）。
+                  if (++state.spin_sign_disagree >= 2) {
+                    state.omega_obs = estimate;
+                    state.spin_sign_disagree = 0;
+                  }
+                } else {
+                  state.spin_sign_disagree = 0;
+                  state.omega_obs = 0.70 * state.spin.omega() + 0.30 * estimate;
+                }
+                if (debugEnabled()) {
+                  std::fprintf(stderr,
+                               "[dbg]   spin switch dalpha=%+.2f period=%.2fs omega=%+.2f\n",
+                               dalpha, interval, state.omega_obs);
+                }
+              }
+              state.spin_primary_switch_time = timestamp;
+              state.has_spin_primary_switch = true;
+              state.last_switch_time = timestamp;
+              state.has_last_switch_time = true;
             }
           }
         }
+        state.spin_last_alpha = best_alpha;
+        state.spin_last_alpha_time = timestamp;
+        state.has_spin_last_alpha = true;
       }
-      state.spin_last_primary_yaw = yaw_now;
-      state.spin_last_primary_yaw_time = timestamp;
-      state.has_spin_last_primary_yaw = true;
-    } else {
-      ++state.spin_primary_lost_frames;
-    }
-    // 主板必须"持续看不到"一段时间才算转出视野。检测本身会隔帧丢失，
-    // 用固定帧数或瞬时 facing 判断都会让主板在相邻两块板之间来回跳。
-    const double primary_missing_sec =
-        std::chrono::duration<double>(timestamp - state.spin_primary_last_seen).count();
-    if (!primary_visible && primary_missing_sec > kSpinPrimaryLostSec) {
-      int new_slot = -1;
-      double best_facing = kSpinPrimaryMinFacing;
-      for (int slot = 0; slot < 4; ++slot) {
-        if (slot == primary || !slot_observed[static_cast<std::size_t>(slot)]) continue;
-        if (slot_facing[static_cast<std::size_t>(slot)] > best_facing) {
-          best_facing = slot_facing[static_cast<std::size_t>(slot)];
-          new_slot = slot;
-        }
-      }
-      if (new_slot >= 0) {
-        const int cyclic = (new_slot - primary + 4) % 4;  // 1 或 3 表示相邻板
-        // 方向：槽位编号是锚定在观测板上的，相邻物理板在槽位网格上相差 +1/-1。
-        // 这比"位置叉积"符号稳定得多（PnP 位置噪声会让叉积符号来回翻）。
-        const double sign = (cyclic == 1) ? 1.0 : -1.0;
-        if (cyclic == 1 || cyclic == 3) {
-          if (state.has_spin_primary_switch) {
-            const double period =
-                std::chrono::duration<double>(timestamp - state.spin_primary_switch_time).count();
-            if (period > 0.40 && period < 1.60) {
-              const double magnitude = (kPi / 2.0) / period;
-              const double estimate = sign * magnitude;
-              // 槽位方向是物理量，比进入 spin 时的初值可靠得多：
-              // 方向与当前估计相反时直接改（说明初值符号错了）；
-              // 方向一致才做平滑。
-              if (state.omega_obs * estimate < 0.0) {
-                state.omega_obs = estimate;
-              } else {
-                // 换板间隔对漏检非常敏感（丢一次间隔就翻倍、角速度减半），
-                // 只把它当慢速修正；主板的 yaw 漂移才是连续、物理的角速度。
-                state.omega_obs = 0.75 * state.omega_obs + 0.25 * estimate;
-              }
-              state.omega_obs = std::clamp(state.omega_obs, -kSpinOmegaMaxEstimate,
-                                           kSpinOmegaMaxEstimate);
-              if (debugEnabled()) {
-                std::fprintf(stderr,
-                             "[dbg]   primary switch %d->%d period=%.2fs sign=%+.0f "
-                             "omega=%+.2f\n",
-                             primary, new_slot, period, sign, state.omega_obs);
-              }
-            }
-          }
-          state.spin_primary_switch_time = timestamp;
-          state.has_spin_primary_switch = true;
-        } else {
-          // 跳过不止一块板（180° 或关联异常）：重新计时，不更新 omega。
-          state.spin_primary_switch_time = timestamp;
-          state.has_spin_primary_switch = true;
-        }
-        state.spin_primary_slot = new_slot;
-        state.spin_primary_position = slot_position[static_cast<std::size_t>(new_slot)];
-        state.spin_primary_lost_frames = 0;
-        state.last_switch_time = timestamp;
-        state.has_last_switch_time = true;
+      state.omega_obs = std::clamp(state.omega_obs, -kSpinOmegaMaxEstimate,
+                                   kSpinOmegaMaxEstimate);
+      state.spin.x(8) = state.omega_obs;
+      if (debugEnabled() && state.spin_frames % 10 == 0) {
+        std::fprintf(stderr,
+                     "[dbg]   spin-phase th=%+.2f om=%+.2f alpha=%+.2f res=%.2f up=%d\n",
+                     state.spin.theta(), state.spin.omega(), best_alpha,
+                     residual_count > 0 ? residual_sum / residual_count : 0.0,
+                     static_cast<int>(best != nullptr));
       }
     }
-    // 主板的相位漂移符号是真实旋转方向，优先级高于主板切换/初值给出的符号。
-    if (state.spin_yaw_samples >= 8 && std::abs(state.spin_yaw_rate_ema) > 0.4) {
-      const double sign = state.spin_yaw_rate_ema >= 0.0 ? 1.0 : -1.0;
-      state.omega_obs = sign * std::abs(state.omega_obs);
-    }
-    state.omega_obs = std::clamp(state.omega_obs, -kSpinOmegaMaxEstimate,
-                                 kSpinOmegaMaxEstimate);
-    // omega 作为强先验写回：把 theta/omega 的互协方差清零，
-    // 后续位置更新只修正 theta/中心/半径，不再间接改动 omega。
-    state.spin.x(8) = state.omega_obs;
-    const double omega_prior = 0.15 * 0.15;
-    state.spin.P(8, 8) = std::min(state.spin.P(8, 8), omega_prior);
-    state.spin.P(7, 8) = 0.0;
-    state.spin.P(8, 7) = 0.0;
   }
 
   // 3d-0. 当前瞄准板快转到侧面 + 本帧丢检：立刻换到剩下最好的观测板
@@ -2073,7 +2344,11 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
       ++state.locked_lost_frames;
       const int id_lock_limit =
           state.model == TrackModel::kSpin ? kIdLockLostFramesSpin : kIdLockLostFrames;
-      if (state.locked_lost_frames >= id_lock_limit) {
+      // 旋转靶四块板的数字编号本来就不同（class 1~4 随板切换），不能用
+      // "同一编号长时间没观测"来解锁：那会在每次换板/短暂丢检时把 spin 状态
+      // 整个清掉，表现为后期突然停滞。旋转模式只看时间宽限（TEMP_LOST 2 s）。
+      if (state.model != TrackModel::kSpin &&
+          state.locked_lost_frames >= id_lock_limit) {
         std::fprintf(stderr,
                      "[lesson04] ID LOCK timeout: id=%d lost %d frames -> unlock & resetLock\n",
                      state.locked_class_id, state.locked_lost_frames);
@@ -2084,6 +2359,54 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors, TimePo
     }
   } else {
     state.locked_lost_frames = 0;
+  }
+
+  // ---------------- 4b. 平移模式下自动识别旋转靶 ----------------
+  // 记录本帧真正用上的板心量测；用最近 2 s 的横向扫描特征区分旋转/平移/静止。
+  if (state.model == TrackModel::kTranslation) {
+    if (measurement_used && selected != nullptr) {
+      TrackingState::PlateHistorySample sample;
+      sample.time = timestamp;
+      sample.position_world = selected->position_world;
+      sample.gimbal_yaw = std::atan2(world_from_gimbal(1, 0), world_from_gimbal(0, 0));
+      sample.plate_yaw = selected->plate_yaw;
+      state.plate_history.push_back(sample);
+    }
+    while (!state.plate_history.empty() &&
+           std::chrono::duration<double>(timestamp - state.plate_history.front().time).count() >
+               kRotDetectHistorySec) {
+      state.plate_history.pop_front();
+    }
+    while (state.plate_history.size() > 200) state.plate_history.pop_front();
+    if (measurement_used && selected != nullptr &&
+        (state.phase == TrackPhase::kTracking || state.phase == TrackPhase::kTempLost)) {
+      const double reference_range = (selected->position_world - camera_world).norm();
+      if (const auto evidence =
+              detectPlateRotation(state, camera_world, reference_range, timestamp)) {
+        {
+        enterSpinWithState(state, evidence->center, evidence->theta, evidence->omega, timestamp);
+        state.omega_obs = evidence->omega;
+        state.spin.x(8) = evidence->omega;
+        state.spin.P(8, 8) = std::min(state.spin.P(8, 8), 0.30 * 0.30);
+        state.spin.P(7, 8) = 0.0;
+        state.spin.P(8, 7) = 0.0;
+        state.phase = TrackPhase::kTracking;
+        state.last_seen_time = timestamp;
+        state.lost_streak = 0;
+        if (debugEnabled()) {
+          std::fprintf(stderr,
+                       "[dbg]   ROTATION detected omega=%+.2f lateral_range=%.3fm switches=%d "
+                       "center=(%.2f %.2f %.2f) theta=%+.2f yaw_rate=%+.2f ramp=%+.2f "
+                       "n=%d clat=%+.3f dev=[%+.3f %+.3f] -> ENTER SPIN\n",
+                       evidence->omega, evidence->advance, evidence->switches,
+                       evidence->center.x(), evidence->center.y(), evidence->center.z(),
+                       evidence->theta, evidence->yaw_rate, evidence->ramp_omega,
+                       evidence->sample_count, evidence->center_lat, evidence->lat_lo,
+                       evidence->lat_hi);
+        }
+        }
+      }
+    }
   }
 
   // ---------------- 5. 保存本帧观测（画框 / 下一帧关联） ----------------

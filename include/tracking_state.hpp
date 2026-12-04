@@ -425,6 +425,14 @@ struct TrackingState {
   TimePoint spin_last_primary_yaw_time{};
   double spin_yaw_rate_ema = 0.0;
   int spin_yaw_samples = 0;
+  // 旋转靶轻量相位跟踪：可见板相对视线的横向偏角 alpha（dev=r·sinα）。
+  // 换板时 alpha 跳 ~90°；相邻两次换板的间隔给出角速度。用 alpha 而不是
+  // "板相对车体中心的方向角"，是因为后者依赖中心沿视线的深度估计（不可观）。
+  bool has_spin_last_alpha = false;
+  double spin_last_alpha = 0.0;
+  TimePoint spin_last_alpha_time{};
+  // 连续多少次换板方向与当前 omega 符号相反。单次噪声不翻符号，连续 2 次才翻。
+  int spin_sign_disagree = 0;
   // 平移模式下平滑后的板方位角与角速度（由相邻帧方位角变化 EMA 得到）
   double plate_yaw = 0.0;
   double omega_obs = 0.0;
@@ -435,6 +443,22 @@ struct TrackingState {
   // ---- PnP 时间平滑 ----
   // 平移模式只用 [0]；旋转模式按板槽位 k 各用一个，避免不同板的量测互相污染。
   std::array<PnpSmoother, 4> observation_filters;
+
+  // ---- 旋转靶识别（平移模式下）----
+  // 最近若干帧实际用上的板心量测（世界系）。旋转靶的可见板心围绕固定的车体
+  // 中心画半径 ~0.21 m 的圆；平移靶的板心沿直线扫过远大于该半径的范围。
+  // 在"垂直视线"的平面内做圆拟合即可区分两者，且不受 PnP 深度误差影响
+  // （深度误差沿视线方向，投影后被去掉）。
+  struct PlateHistorySample {
+    TimePoint time{};
+    Eigen::Vector3d position_world = Eigen::Vector3d::Zero();
+    // 同一时刻云台偏航角（IMU 世界系）。
+    double gimbal_yaw = 0.0;
+    // 该量测的板方位角（板外法线世界方位角）。可见板心 = 车体中心 + r·u(yaw)，
+    // 多条这样的射线求交可得到对 PnP 深度误差免疫的车体中心。
+    double plate_yaw = 0.0;
+  };
+  std::deque<PlateHistorySample> plate_history;
 
   // ---- 选板策略（旋转靶） ----
   int aim_slot = 0;                    // 命中时刻最正对己方的板槽位 k

@@ -151,12 +151,17 @@ run_one() {
     python3 - "$OUT/scores_${name}.json" "$name" <<'PY'
 import json, sys
 path, name = sys.argv[1], sys.argv[2]
+names = {0: "static", 1: "translating", 2: "rotating"}
 data = json.load(open(path))
 rows = [t for t in data.get("targets", []) if t.get("shots", 0) > 0]
 if not rows:
     print(f"{name}: 没有计分记录（检查 allow_fire / 窗口焦点）")
 for t in rows:
-    print(f"{name}: shots={t['shots']} hits={t['hits']} "
+    actual = names.get(t.get("target"), f"target{t.get('target')}")
+    if actual != name:
+        print(f"警告: 请求 {name}，但仿真计分实际是 {actual}（F6 按键可能未生效），"
+              f"本次结果按 {actual} 计")
+    print(f"{name}({actual}): shots={t['shots']} hits={t['hits']} "
           f"acc={t['accuracy_percent']:.1f}% dps={t['dps']:.1f} "
           f"off_target={t['off_target']} test={t['test_seconds']:.1f}s")
 PY
